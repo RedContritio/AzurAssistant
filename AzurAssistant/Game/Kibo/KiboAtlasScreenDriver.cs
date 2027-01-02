@@ -495,6 +495,12 @@ public sealed class KiboAtlasScreenDriver(
             var anchorY = (strip.TopY + strip.BottomY) / 2;
             await ClickAsync(new KiboAtlasPoint(anchorX, anchorY),
                 frame => DetectPage(frame) == KiboAtlasPage.Detail, token);
+            await ActAsync("移至底部卡片栏以滚轮翻页", async frame =>
+            {
+                if (DetectPage(frame) != KiboAtlasPage.Detail)
+                    throw new InputUnavailableException("滚轮翻页前画面已离开详情页。");
+                await context.Input.MoveMenuPointerToAsync(frame, new ClientPoint(anchorX, anchorY), token);
+            }, token);
         }
 
         context.Log("拖动底部栏未产生明显位移，改用滚轮兜底翻页");

@@ -94,29 +94,36 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
 
         internal static ClientPoint ChooseParkPoint(FrameSnapshot frame, ClientPoint clicked)
         {
+            var topY = Math.Clamp(Math.Min(16, Math.Max(1, frame.Height / 60)), 0, Math.Max(0, frame.Height - 1));
             var primary = new ClientPoint(
                 Math.Clamp(frame.Width / 2, 0, Math.Max(0, frame.Width - 1)),
-                Math.Clamp(Math.Min(16, Math.Max(1, frame.Height / 60)), 0, Math.Max(0, frame.Height - 1)));
+                topY);
             if (Math.Abs(clicked.X - primary.X) > 80 || Math.Abs(clicked.Y - primary.Y) > 80)
                 return primary;
+            // 回退点同样留在顶部空白边缘（避开左侧特殊副本横幅与云游戏左侧悬浮球）。
             return new ClientPoint(
-                Math.Clamp(Math.Min(16, Math.Max(1, frame.Width / 100)), 0, Math.Max(0, frame.Width - 1)),
-                Math.Clamp(frame.Height / 2, 0, Math.Max(0, frame.Height - 1)));
+                Math.Clamp(frame.Width / 4, 0, Math.Max(0, frame.Width - 1)),
+                topY);
         }
 
         private async Task TryParkPointerAsync(FrameSnapshot frame, ClientPoint clicked, CancellationToken token)
         {
-            if (frame.Width <= 0 || frame.Height <= 0) return;
+            if (_disposed || token.IsCancellationRequested || frame.Width <= 0 || frame.Height <= 0) return;
+            var age = System.Diagnostics.Stopwatch.GetElapsedTime(0) - frame.SystemTimestamp;
+            if (age < TimeSpan.Zero || age >= TimeSpan.FromMilliseconds(950)) return;
             var park = ChooseParkPoint(frame, clicked);
-            if (frame.DeferIfObscured(park.X, park.Y, 1, 1)) return;
-            await _execution.DelayAsync(PostClickParkDelay, token);
             try
             {
+                // 绝不在持有 EnterActionAsync 期间调用 _execution.DelayAsync，避免暂停/帧中断引发 AB-BA 死锁。
+                await Task.Delay(PostClickParkDelay, token);
+                if (_disposed || token.IsCancellationRequested || !_execution.IsObservationCurrent(frame)) return;
                 await backend.MovePointerToAsync(frame, park, token);
             }
-            catch (Exception error) when (error is NotSupportedException or InputUnavailableException or InvalidOperationException)
+            catch (Exception error) when (error is NotSupportedException or InputUnavailableException
+                or InvalidOperationException or System.Runtime.InteropServices.COMException or OperationCanceledException)
             {
-                // 点击本身已成功发出；停靠点暂时被遮挡、帧龄刚好超限或后端不支持移位时静默跳过，不影响本次点击结果。
+                // 点击本身已成功发出；停靠期间遇到取消、暂停失效、遮挡、帧龄超限、WebView 断开或后端不支持移位时静默跳过，
+                // 确保点击节拍记录与调用方计数不受影响。
             }
         }
         public Task MovePointerToAsync(FrameSnapshot frame, ClientPoint point, CancellationToken token)
