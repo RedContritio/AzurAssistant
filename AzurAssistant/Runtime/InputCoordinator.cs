@@ -73,16 +73,52 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
         }
         internal Task PrepareForResumeAsync(CancellationToken token)
         { ObjectDisposedException.ThrowIf(_disposed, this); token.ThrowIfCancellationRequested(); return _focus?.PrepareForObservationAsync(token) ?? backend.ActivateAsync(token); }
+        private static readonly TimeSpan PostClickParkDelay = TimeSpan.FromMilliseconds(40);
+
         public Task ClickAsync(FrameSnapshot frame, ClientPoint point, CancellationToken token)
             => ClickAsync(frame, point, token, null);
         public Task ClickMenuAsync(FrameSnapshot frame, ClientPoint point, CancellationToken token, TimeSpan? maxAge = null)
-            => ClickAsync(frame, point, token, maxAge ?? MenuFrameAgeLimit);
+            => ClickAsync(frame, point, token, maxAge ?? MenuFrameAgeLimit, parkAfterClick: true);
         public Task ClickMenuAsync(FrameSnapshot frame, ClientPoint point, CancellationToken token, TimeSpan maxAge, bool retry)
-            => ClickAsync(frame, point, token, maxAge, retry);
-        private Task ClickAsync(FrameSnapshot frame, ClientPoint point, CancellationToken token, TimeSpan? menuFrameAgeLimit, bool menuRetry = false)
+            => ClickAsync(frame, point, token, maxAge, retry, parkAfterClick: true);
+        private Task ClickAsync(FrameSnapshot frame, ClientPoint point, CancellationToken token, TimeSpan? menuFrameAgeLimit,
+            bool menuRetry = false, bool parkAfterClick = false)
             => frame.DeferIfObscured(point.X, point.Y, 1, 1)
                 ? Task.FromException(new ObservationInvalidatedException())
-                : ClickWhenReadyAsync(frame, () => backend.ClickAsync(frame, point, token), token, menuFrameAgeLimit, menuRetry);
+                : ClickWhenReadyAsync(frame, async () =>
+                {
+                    await backend.ClickAsync(frame, point, token);
+                    if (parkAfterClick)
+                        await TryParkPointerAsync(frame, point, token);
+                }, token, menuFrameAgeLimit, menuRetry);
+
+        internal static ClientPoint ChooseParkPoint(FrameSnapshot frame, ClientPoint clicked)
+        {
+            var primary = new ClientPoint(
+                Math.Clamp(frame.Width / 2, 0, Math.Max(0, frame.Width - 1)),
+                Math.Clamp(Math.Min(16, Math.Max(1, frame.Height / 60)), 0, Math.Max(0, frame.Height - 1)));
+            if (Math.Abs(clicked.X - primary.X) > 80 || Math.Abs(clicked.Y - primary.Y) > 80)
+                return primary;
+            return new ClientPoint(
+                Math.Clamp(Math.Min(16, Math.Max(1, frame.Width / 100)), 0, Math.Max(0, frame.Width - 1)),
+                Math.Clamp(frame.Height / 2, 0, Math.Max(0, frame.Height - 1)));
+        }
+
+        private async Task TryParkPointerAsync(FrameSnapshot frame, ClientPoint clicked, CancellationToken token)
+        {
+            if (frame.Width <= 0 || frame.Height <= 0) return;
+            var park = ChooseParkPoint(frame, clicked);
+            if (frame.DeferIfObscured(park.X, park.Y, 1, 1)) return;
+            await _execution.DelayAsync(PostClickParkDelay, token);
+            try
+            {
+                await backend.MovePointerToAsync(frame, park, token);
+            }
+            catch (Exception error) when (error is NotSupportedException or InputUnavailableException or InvalidOperationException)
+            {
+                // 点击本身已成功发出；停靠点暂时被遮挡、帧龄刚好超限或后端不支持移位时静默跳过，不影响本次点击结果。
+            }
+        }
         public Task MovePointerToAsync(FrameSnapshot frame, ClientPoint point, CancellationToken token)
             => ActAsync(frame, () => backend.MovePointerToAsync(frame, point, token), token);
         public Task HoldCurrentMouseAsync(FrameSnapshot frame, TimeSpan duration, CancellationToken token)
