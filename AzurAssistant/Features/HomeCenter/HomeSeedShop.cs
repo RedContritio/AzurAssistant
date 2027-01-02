@@ -83,12 +83,16 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
             var confirmedBottom = false;
             var frame = start;
 
-            var sawSoldOutOnPage = false;
+            var everAvailable = new HashSet<HomeSeed>();
             var soldOutCutoff = false;
+            var probedPageCutoff = false;
 
-            bool ApplyStocks(IReadOnlyDictionary<HomeSeed, SeedStock> stocks)
+            (bool HasAvailable, bool HasSoldOutOnThisFrame, bool TopRowSoldOut) ApplyStocks(
+                IReadOnlyDictionary<HomeSeed, SeedStock> stocks)
             {
                 var hasAvailable = false;
+                var hasSoldOut = false;
+                var topRowSoldOut = false;
                 foreach (var seed in left.ToArray())
                 {
                     if (!stocks.TryGetValue(seed, out var stock)) continue;
@@ -96,15 +100,18 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                     {
                         soldOut.Add(seed);
                         left.Remove(seed);
+                        everAvailable.Remove(seed);
                         neverSeen.Remove(seed);
                         unknown.Remove(seed);
-                        sawSoldOutOnPage = true;
+                        hasSoldOut = true;
+                        if (stock.Center is { Y: <= 360 }) topRowSoldOut = true;
                         context.Log($"{seed.Name} 今日限购已售罄，跳过");
                         context.Log($"「{seed.Name}」库存判定：{stock.Reason}");
                     }
                     else if (stock.State == SeedAvailability.Available)
                     {
                         hasAvailable = true;
+                        everAvailable.Add(seed);
                         neverSeen.Remove(seed);
                         unknown.Remove(seed);
                     }
@@ -114,22 +121,30 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                         unknown[seed] = stock.Reason;
                     }
                 }
-                return hasAvailable;
+                return (hasAvailable, hasSoldOut, topRowSoldOut);
             }
 
-            async Task<bool> CheckSoldOutCutoffAsync(FrameSnapshot current, bool hasAvailable)
+            async Task<bool> CheckSoldOutCutoffAsync(FrameSnapshot current,
+                (bool HasAvailable, bool HasSoldOutOnThisFrame, bool TopRowSoldOut) summary,
+                bool allowTopProbe)
             {
-                if (hasAvailable || unknown.Count > 0 || left.Count == 0) return false;
-                if (!sawSoldOutOnPage)
+                if (summary.HasAvailable || unknown.Count > 0 || left.Count == 0
+                    || left.Any(everAvailable.Contains))
+                    return false;
+
+                var reachedSoldOut = summary.TopRowSoldOut
+                    || (summary.HasSoldOutOnThisFrame && purchased.Count > 0);
+                if (!reachedSoldOut && allowTopProbe && !probedPageCutoff)
                 {
-                    var probe = await FindFirstVisibleSeedAsync(current, token);
+                    probedPageCutoff = true;
+                    var probe = await FindTopRowVisibleSeedAsync(current, token);
                     if (probe is { State: SeedAvailability.SoldOut })
                     {
-                        sawSoldOutOnPage = true;
-                        context.Log($"当前页首个可见种子「{probe.Seed.Name}」已售罄，跳过后续翻页");
+                        reachedSoldOut = true;
+                        context.Log($"当前页首行首个可见种子「{probe.Seed.Name}」已售罄，跳过后续翻页");
                     }
                 }
-                if (!sawSoldOutOnPage) return false;
+                if (!reachedSoldOut) return false;
                 context.Log($"当前页已进入售罄区且无其他可购买目标，其余 {left.Count} 种种子视为已售罄并提前结束翻页");
                 foreach (var remaining in left) soldOut.Add(remaining);
                 left.Clear();
@@ -138,8 +153,8 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                 return true;
             }
 
-            var initialHasAvailable = ApplyStocks(await ClassifySeedsAsync(start, left.ToList(), token));
-            if (left.Count == 0 || await CheckSoldOutCutoffAsync(start, initialHasAvailable))
+            var initialSummary = ApplyStocks(await ClassifySeedsAsync(start, left.ToList(), token));
+            if (left.Count == 0 || await CheckSoldOutCutoffAsync(start, initialSummary, allowTopProbe: true))
                 return SoldOutPhrase;
             if (targets.Count > 1)
             {
@@ -152,8 +167,8 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                     await WaitAsync("确认批量购买已开启", frame => IsShop(frame) && Match(frame, "batch-on") is not null, token);
                 }
                 frame = await WaitAsync("确认小铺种子列表", IsShop, token);
-                var batchHasAvailable = ApplyStocks(await ClassifySeedsAsync(frame, left.ToList(), token));
-                if (left.Count == 0 || await CheckSoldOutCutoffAsync(frame, batchHasAvailable))
+                var batchSummary = ApplyStocks(await ClassifySeedsAsync(frame, left.ToList(), token));
+                if (left.Count == 0 || await CheckSoldOutCutoffAsync(frame, batchSummary, allowTopProbe: false))
                     return SoldOutPhrase;
             }
 
@@ -161,11 +176,12 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
             {
                 if (page > 0)
                 {
-                    sawSoldOutOnPage = false;
+                    probedPageCutoff = false;
                     frame = await WaitAsync("确认小铺列表", IsShop, token);
+                    var pageSummary = ApplyStocks(await ClassifySeedsAsync(frame, left.ToList(), token));
+                    if (left.Count == 0 || await CheckSoldOutCutoffAsync(frame, pageSummary, allowTopProbe: false)) break;
                 }
-                var pageHasAvailable = ApplyStocks(await ClassifySeedsAsync(frame, left.ToList(), token));
-                if (left.Count == 0 || await CheckSoldOutCutoffAsync(frame, pageHasAvailable)) break;
+                var boughtOnPage = false;
                 foreach (var seed in left.ToArray())
                 {
                     if (unknown.ContainsKey(seed)) continue;
@@ -184,12 +200,17 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                     totalCost = checked(totalCost + seed.UnitPrice * quantity);
                     purchased.Add(seed);
                     left.Remove(seed);
+                    everAvailable.Remove(seed);
+                    boughtOnPage = true;
                     frame = await WaitAsync("确认种子列表", IsShop, token);
                 }
                 if (left.Count == 0) break;
-                frame = await WaitAsync("确认小铺可滚动列表", IsShop, token);
-                var postBuyHasAvailable = ApplyStocks(await ClassifySeedsAsync(frame, left.ToList(), token));
-                if (left.Count == 0 || await CheckSoldOutCutoffAsync(frame, postBuyHasAvailable)) break;
+                if (boughtOnPage || page > 0)
+                {
+                    frame = await WaitAsync("确认小铺可滚动列表", IsShop, token);
+                    var postBuySummary = ApplyStocks(await ClassifySeedsAsync(frame, left.ToList(), token));
+                    if (left.Count == 0 || await CheckSoldOutCutoffAsync(frame, postBuySummary, allowTopProbe: false)) break;
+                }
                 // Keep the pointer over the list by dragging within the gutter between cards.
                 frame = await WaitAsync("刷新拖动前画面", IsShop, token);
                 _lastDragBeforeFrame = frame;
@@ -594,24 +615,66 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
         return new PixelRegion(x, y, right - x, bottom - y);
     }
 
+    private static PixelRegion ClampToListRegion(PixelRegion region, FrameSnapshot frame)
+    {
+        var list = ClampRegion(SeedListRegion, frame);
+        var x = Math.Clamp(region.X, list.X, Math.Max(list.X, list.X + list.Width - 1));
+        var y = Math.Clamp(region.Y, list.Y, Math.Max(list.Y, list.Y + list.Height - 1));
+        var right = Math.Clamp(region.X + region.Width, x + 1, list.X + list.Width);
+        var bottom = Math.Clamp(region.Y + region.Height, y + 1, list.Y + list.Height);
+        return new PixelRegion(x, y, right - x, bottom - y);
+    }
+
     // 卡片内「售罄」印章位于标题中心下方约 +68px，倒计时位于下方约 +98px；不得向标题上方跨行取区。
     internal static PixelRegion SoldOutMarkRegion(ClientPoint center) => new(center.X - 70, center.Y + 42, 140, 56);
     internal static PixelRegion TimerRegion(ClientPoint center) => new(center.X - 80, center.Y + 70, 160, 55);
 
-    private async Task<SeedStock?> FindFirstVisibleSeedAsync(FrameSnapshot frame, CancellationToken token)
+    private async Task<bool> VerifySeedTitleAtAsync(FrameSnapshot frame, ClientPoint center, HomeSeed seed, CancellationToken token)
+    {
+        var region = ClampToListRegion(new PixelRegion(center.X - 68, center.Y - 16, 144, 34), frame);
+        var lines = await ReadOcrAsync(frame, region, 2, token);
+        return lines.Any(line => line.Confidence >= .80
+            && (CleanOcr(line.Text).StartsWith(seed.Name, StringComparison.Ordinal)
+                || CleanOcr(line.Text).StartsWith(seed.Crop + "种子", StringComparison.Ordinal)));
+    }
+
+    private async Task<SeedStock?> FindTopRowVisibleSeedAsync(FrameSnapshot frame, CancellationToken token)
     {
         if (!IsShop(frame)) return null;
+        const int topRowMaxY = 360;
         HomeSeed? topSeed = null;
         ClientPoint topCenter = default;
         foreach (var seed in HomeSeed.Choices)
         {
             var title = MatchSeedWithCandidate(frame, seed.Id, out var best);
-            var center = title?.Center ?? (best.Score >= .80 ? best.Center : (ClientPoint?)null);
-            if (center is not { } pos) continue;
+            ClientPoint? center = title?.Center;
+            if (center is null && best.Score >= .80 && best.Center.Y <= topRowMaxY
+                && await VerifySeedTitleAtAsync(frame, best.Center, seed, token))
+                center = best.Center;
+            if (center is not { } pos || pos.Y > topRowMaxY) continue;
             if (topSeed is null || pos.Y < topCenter.Y - 24 || (Math.Abs(pos.Y - topCenter.Y) <= 24 && pos.X < topCenter.X))
             {
                 topSeed = seed;
                 topCenter = pos;
+            }
+        }
+        if (topSeed is null)
+        {
+            var topStrip = ClampRegion(new PixelRegion(SeedListRegion.X, SeedListRegion.Y, SeedListRegion.Width, 120), frame);
+            var lines = await ReadOcrAsync(frame, topStrip, 2, token);
+            foreach (var seed in HomeSeed.Choices)
+            {
+                var line = lines.Where(item => item.Confidence >= .80)
+                    .FirstOrDefault(item => CleanOcr(item.Text).StartsWith(seed.Name, StringComparison.Ordinal)
+                        || CleanOcr(item.Text).StartsWith(seed.Crop + "种子", StringComparison.Ordinal));
+                if (line is null) continue;
+                var pos = new ClientPoint((int)Math.Round(line.X + line.Width / 2), (int)Math.Round(line.Y + line.Height / 2));
+                if (pos.Y > topRowMaxY) continue;
+                if (topSeed is null || pos.Y < topCenter.Y - 24 || (Math.Abs(pos.Y - topCenter.Y) <= 24 && pos.X < topCenter.X))
+                {
+                    topSeed = seed;
+                    topCenter = pos;
+                }
             }
         }
         if (topSeed is null) return null;
@@ -621,7 +684,7 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
 
     private async Task<TextRegion?> ReadSoldOutMarkAsync(FrameSnapshot frame, ClientPoint center, CancellationToken token)
     {
-        var region = ClampRegion(SoldOutMarkRegion(center), frame);
+        var region = ClampToListRegion(SoldOutMarkRegion(center), frame);
         var lines = await ReadOcrAsync(frame, region, 2, token);
         return lines.Where(line => line.Confidence >= .70
                 && (line.Text.Contains("售罄", StringComparison.Ordinal) || line.Text.Contains("售馨", StringComparison.Ordinal)))
@@ -630,7 +693,7 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
 
     private async Task<TextRegion?> ReadTimerAsync(FrameSnapshot frame, ClientPoint center, CancellationToken token)
     {
-        var region = ClampRegion(TimerRegion(center), frame);
+        var region = ClampToListRegion(TimerRegion(center), frame);
         var lines = await ReadOcrAsync(frame, region, 2, token);
         return lines.Where(line => line.Confidence >= .70 && Regex.IsMatch(line.Text, @"\d+\s*(小时|分钟|分|秒)"))
             .OrderByDescending(line => line.Confidence).FirstOrDefault();
