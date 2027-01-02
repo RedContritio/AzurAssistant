@@ -101,7 +101,7 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
         var switchSuccesses = 0;
         var switchFailures = 0;
         var noChangeStarts = 0;
-        int? lastMaxQuantity = null;
+        (string Title, int Quantity)? lastMax = null;
 
         MillRecipeOutcome Finish(string reason, bool complete = false)
             => new(produced, switchAttempts, switchSuccesses, switchFailures, reason, complete);
@@ -195,7 +195,7 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
                     }
                     switchSuccesses++;
                     switched = true;
-                    lastMaxQuantity = null;
+                    lastMax = null;
                     io.Log($"切档成功且新档 X≥U（X={reading.Owned} ≥ U={reading.UnitCost}）→ 继续造（回到循环开头重读）");
                     break;
                 }
@@ -207,9 +207,10 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
                 continue;
             }
 
-            // X ≥ U（至少能做一份）：若本轮仍保持上一轮 MAX 后的批量且原料足够（X≥Y），直接开始生产，跳过重复点 MAX。
-            var skipMax = lastMaxQuantity is int prevMax && prevMax > 0
-                && reading.Quantity == prevMax && reading.EnoughForQuantity;
+            // X ≥ U（至少能做一份）：若本轮仍保持上一轮成功生产后的 MAX 批量（Q>1 且档位一致）且原料足够（X≥Y），直接开始生产，跳过重复点 MAX。
+            var skipMax = lastMax is { } prevMax && prevMax.Quantity > 1
+                && string.Equals(prevMax.Title, reading.Title, StringComparison.Ordinal)
+                && reading.Quantity == prevMax.Quantity && reading.EnoughForQuantity;
             if (skipMax)
             {
                 io.Log($"第 {iteration} 轮：数量 Q={reading.Quantity} 已保持上轮 MAX 且 X={reading.Owned}≥Y={reading.Required}，跳过重复点 MAX");
@@ -236,7 +237,7 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
                 }
                 if (!reading.EnoughForQuantity)
                 {
-                    lastMaxQuantity = null;
+                    lastMax = null;
                     if (reading.Owned < reading.UnitCost)
                     {
                         io.Log($"第 {iteration} 轮：点 MAX 后 X<U（X={reading.Owned} U={reading.UnitCost}）→ 回到循环开头按当前档不足处理（切档）");
@@ -245,7 +246,6 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
                     io.Log($"第 {iteration} 轮：点 MAX 后仍 X<Y（X={reading.Owned} Y={reading.Required}）→ 该配方结束，原因=异常：MAX 后 X<Y；{io.Screenshot("mill-max-not-enough")}");
                     return Finish("异常：MAX 后 X<Y");
                 }
-                lastMaxQuantity = reading.Quantity;
             }
             if (reading.ProductOwned >= 0 && reading.ProductOwned + reading.Quantity > limit)
                 io.Log($"第 {iteration} 轮：产物拥有 {reading.ProductOwned} + 本次可制作 {reading.Quantity} 将超过上限 {limit}，按现有口径点一次开始生产后结束");
@@ -255,9 +255,11 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
             {
                 produced++;
                 noChangeStarts = 0;
+                lastMax = reading.Quantity > 1 ? (reading.Title, reading.Quantity) : null;
                 io.Log($"第 {iteration} 轮：点「开始生产」确认画面变化（队列数/比例/拥有数量至少一项变动）→ 本配方累计生产 {produced} 次；回到同一配方重读，仍 X≥U 继续造");
                 continue;
             }
+            lastMax = null;
             if (!startOutcome.Clicked)
             {
                 io.Log($"第 {iteration} 轮：点「开始生产」未发出点击（{startOutcome.FailureReason}）→ 该配方结束，原因=异常：开始生产未发出点击；{io.Screenshot("mill-start-not-clicked")}");
