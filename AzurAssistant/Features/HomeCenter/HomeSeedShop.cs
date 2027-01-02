@@ -160,7 +160,8 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                 frame = await WaitAsync("刷新拖动前画面", IsShop, token);
                 _lastDragBeforeFrame = frame;
                 var beforeScroll = ListFingerprint(frame);
-                await ActAsync(frame, (f, ct) => context.Input.DragMenuAsync(f, new(268, 882), new(268, 517), ct), token);
+                await ActAsync(frame, (f, ct) => context.Input.DragMenuAsync(f, new(268, 882), new(268, 517), ct), token,
+            quiescenceRegion: FrameStability.DragBandRegion(frame, new(268, 882), new(268, 517)), isDrag: true);
                 var afterScroll = await WaitForListStableAsync("确认拖动后的小铺", token, frame);
                 _lastDragAfterFrame = afterScroll.Frame;
                 if (afterScroll.Stable && beforeScroll.SequenceEqual(afterScroll.Fingerprint))
@@ -834,7 +835,7 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
 
     private async Task ActAsync(FrameSnapshot frame, Func<FrameSnapshot, CancellationToken, Task> action, CancellationToken token,
         string? step = null, Func<FrameSnapshot, CancellationToken, Task<bool>>? recheck = null, TimeSpan? settle = null,
-        bool restartObservation = false)
+        bool restartObservation = false, PixelRegion? quiescenceRegion = null, bool isDrag = false)
     {
         for (var refreshes = 0; ; refreshes++)
         {
@@ -855,7 +856,10 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                 throw new UiStepException((step ?? "小铺输入") + "未确认：" + error.Message);
             }
         }
-        await context.Execution.DelayAsync(settle ?? _timing.ActionSettle, token);
+        if (settle is { } explicitDelay)
+            await context.Execution.DelayAsync(explicitDelay, token);
+        else
+            await SettlePolicy.WaitVisualAsync(context, _timing.SettleTimeout, _timing.PollInterval, token, quiescenceRegion, isDrag);
         _after = Now;
     }
 }

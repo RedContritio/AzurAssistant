@@ -190,7 +190,7 @@ internal sealed class AccountSwitchTask(string account, DailyUiTiming timing,
                     context.Log(message);
                     step = next;
                     evidence = default;
-                    await clock.DelayAsync(timing.ActionSettle, ct);
+                    await clock.DelayAsync(timing.SettleTimeout, ct);
                     after = Now;
                 }
                 catch (ObservationInvalidatedException)

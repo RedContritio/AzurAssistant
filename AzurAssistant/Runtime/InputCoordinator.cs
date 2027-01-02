@@ -104,6 +104,8 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
         public Task ClickCurrentAsync(FrameSnapshot frame, CancellationToken token)
             => ClickWhenReadyAsync(frame, () => backend.ClickCurrentAsync(frame, token), token);
 
+        private static readonly TimeSpan ShortThrottleTailLimit = TimeSpan.FromMilliseconds(200);
+
         private async Task ClickWhenReadyAsync(FrameSnapshot frame, Func<Task> click, CancellationToken token, TimeSpan? menuFrameAgeLimit = null, bool menuRetry = false)
         {
             if (_clickControl is null) { await ActAsync(frame, click, token, menuFrameAgeLimit, menuRetry: menuRetry); return; }
@@ -111,18 +113,23 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
             try
             {
                 var remaining = _nextClickAt - _execution.Elapsed;
+                var waitedThrottle = false;
                 if (remaining > TimeSpan.Zero)
                 {
                     await _execution.DelayAsync(remaining, token);
-                    _clickControl.InvalidateObservations(changeGeneration: false);
-                    throw new ObservationInvalidatedException();
+                    if (remaining > ShortThrottleTailLimit)
+                    {
+                        _clickControl.InvalidateObservations(changeGeneration: false);
+                        throw new ObservationInvalidatedException();
+                    }
+                    waitedThrottle = true;
                 }
                 await ActAsync(frame, async () =>
                 {
                     var started = _execution.Elapsed;
                     await click();
                     _nextClickAt = started + _clickInterval;
-                }, token, menuFrameAgeLimit, menuRetry: menuRetry);
+                }, token, menuFrameAgeLimit, menuRetry: menuRetry, verifyFrameAge: waitedThrottle);
             }
             finally { _clickGate.Release(); }
         }
@@ -254,7 +261,7 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
             }
             public void Dispose() { if (_disposed) return; _disposed = true; backendHold.Dispose(); }
         }
-        private async Task ActAsync(FrameSnapshot frame, Func<Task> action, CancellationToken token, TimeSpan? menuFrameAgeLimit = null, int? holdGeneration = null, bool menuRetry = false)
+        private async Task ActAsync(FrameSnapshot frame, Func<Task> action, CancellationToken token, TimeSpan? menuFrameAgeLimit = null, int? holdGeneration = null, bool menuRetry = false, bool verifyFrameAge = false)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var generation = holdGeneration ?? _execution.Generation;
@@ -268,7 +275,7 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
             if (_focus is not null && await _focus.ReobserveIfChangedAsync(frame, token)) throw new ObservationInvalidatedException();
             if (!_execution.IsObservationCurrent(frame)) throw new ObservationInvalidatedException();
             // 等待、排队或恢复焦点都可能耗尽原画面的有效期。在实际发送前按调用方的时限复核。
-            if (menuFrameAgeLimit is { } maxAge && (menuRetry || _interactionDelay is not null))
+            if (menuFrameAgeLimit is { } maxAge && (menuRetry || verifyFrameAge || _interactionDelay is not null))
             {
                 var age = System.Diagnostics.Stopwatch.GetElapsedTime(0) - frame.SystemTimestamp;
                 if (age < TimeSpan.Zero || age > maxAge) throw new ObservationInvalidatedException(expiredBeforeInput: true);

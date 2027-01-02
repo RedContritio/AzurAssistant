@@ -55,7 +55,7 @@ public sealed class HomeCenterTask(IDailyUiRecognizer recognizer, IDiningSatiety
             Task<bool> AcceptResult(ObservedUi observed, CancellationToken cancellation) => Task.FromResult(
                 observed.Ui.Page != source.Ui.Page || (observed.Ui.Has(target)
                     || source.Ui.Page == DailyPage.Ranch && observed.Ui.Has("ranch-basket-empty"))
-                && context.Execution.Elapsed - attempt >= delays.ActionSettle + delays.RetryDelay);
+                && context.Execution.Elapsed - attempt >= delays.SettleTimeout + delays.RetryDelay);
             var reward = await claims.CollectAsync(navigator, source, target, $"收取{name}产出", offsetY, AcceptResult, token);
             if (reward.Ui.Page == DailyPage.HomeLevelUp)
                 reward = await navigator.DismissHomeLevelUpAsync(reward, token, DailyPage.HomeReward, source.Ui.Page);
@@ -524,8 +524,9 @@ public sealed class HomeCenterTask(IDailyUiRecognizer recognizer, IDiningSatiety
             return confirmed;
         }
 
+        // 餐桌喂食允许饱腹值未变也通过（用于识别吃满或失败），显式保留完整等待窗口以确保数字已刷新。
         table = await navigator.TransitionAsync(table, target, step, token, "dining-close",
-            allowRetry: false, accept: ConfirmResult, pages: [DailyPage.DiningTable]);
+            allowRetry: false, accept: ConfirmResult, settle: (timing ?? DailyUiTiming.Default).SettleTimeout, pages: [DailyPage.DiningTable]);
         return (table, previous!);
     }
 

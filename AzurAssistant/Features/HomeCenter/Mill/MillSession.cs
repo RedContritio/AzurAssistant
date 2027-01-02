@@ -164,26 +164,12 @@ internal sealed partial class MillSession
                 if (generation != context.Execution.Generation) throw;
                 continue;
             }
-            await context.Execution.DelayAsync(timing.ActionSettle, token);
+            await SettlePolicy.WaitVisualAsync(context, timing.SettleTimeout, timing.PollInterval, token);
             return;
         }
         throw new ObservationInvalidatedException();
     }
 
-    private static bool Unchanged(FrameSnapshot a, FrameSnapshot b, PixelRegion region)
-    {
-        if (region.X < 0 || region.Y < 0 || region.X + region.Width > a.Width || region.Y + region.Height > a.Height
-            || a.Pixels.Length < a.Stride * a.Height || b.Pixels.Length < b.Stride * b.Height) return false;
-        var left = a.Pixels.Span;
-        var right = b.Pixels.Span;
-        var changes = 0;
-        for (var y = region.Y; y < region.Y + region.Height; y += 2)
-        for (var x = region.X; x < region.X + region.Width; x += 2)
-        {
-            var k = y * a.Stride + x * 4;
-            var delta = Math.Abs(left[k] - right[k]) + Math.Abs(left[k + 1] - right[k + 1]) + Math.Abs(left[k + 2] - right[k + 2]);
-            if (delta > 85 && ++changes > region.Width * region.Height / 400) return false;
-        }
-        return true;
-    }
+    private static bool Unchanged(FrameSnapshot a, FrameSnapshot b, PixelRegion region) =>
+        FrameStability.IsRegionStable(a, b, region, step: 2, channelDeltaLimit: 0, sumDeltaLimit: 85, maxChangedRatio: 0.01);
 }

@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using AzurAssistant.Contracts;
+using AzurAssistant.Vision;
 
 namespace AzurAssistant.Game.Ui;
 
-public sealed record DailyUiTiming(TimeSpan StepTimeout, TimeSpan PollInterval, TimeSpan ActionSettle)
+public sealed record DailyUiTiming(TimeSpan StepTimeout, TimeSpan PollInterval, TimeSpan SettleTimeout)
 {
-    public static TimeSpan MinimumClickInterval { get; } = TimeSpan.FromMilliseconds(1200);
+    public static TimeSpan MinimumClickInterval { get; } = TimeSpan.FromMilliseconds(400);
     public TimeSpan StableDuration { get; init; } = TimeSpan.FromMilliseconds(500);
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(3);
     public TimeSpan InvalidFrameDelay { get; init; } = TimeSpan.FromMilliseconds(10);
@@ -124,8 +125,17 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
             throw;
         }
         _after = Now;
+        var draggedAt = context.Execution.Elapsed;
         context.Log(step);
-        await context.Execution.DelayAsync(timing.ActionSettle, token);
+        var policy = SettlePolicy.ForMode(context.Execution.LowPerformance);
+        if (policy.AllowVisualEarlySettle)
+        {
+            await context.Execution.DelayAsync(policy.DragMinSettle, token);
+            var dragBand = FrameStability.DragBandRegion(source.Frame, from, to);
+            return await WaitCoreAsync(step + "后确认页面", token, null, [page, .. revealedPages],
+                quiescenceRegion: dragBand, dragOriginAt: draggedAt);
+        }
+        await context.Execution.DelayAsync(timing.SettleTimeout, token);
         return await WaitAsync(step + "后确认页面", token, null, [page, .. revealedPages]);
     }
 
@@ -152,17 +162,23 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
     private async Task<ObservedUi> WaitCoreAsync(string step, CancellationToken token, string? target, DailyPage[] pages,
         ObservedUi? origin = null, string? actionTarget = null, int offsetY = 0, bool allowRetry = true,
         Func<ObservedUi, CancellationToken, Task<bool>>? accept = null, bool watchCombat = false, TimeSpan? timeout = null,
-        TimeSpan? settle = null)
+        TimeSpan? settle = null, PixelRegion? quiescenceRegion = null, TimeSpan? dragOriginAt = null)
     {
         var limit = timeout ?? timing.StepTimeout;
-        var settleFor = settle ?? timing.ActionSettle;
+        var explicitSettle = settle.HasValue;
+        var settleFor = settle ?? timing.SettleTimeout;
+        var policy = SettlePolicy.ForMode(context.Execution.LowPerformance);
         using var deadline = context.Execution.CreateDeadline(token);
         deadline.CancelAfter(limit);
         ObservedUi? previous = null;
-        var stableSince = TimeSpan.Zero;
+        ObservedUi? lastMatched = null;
+        var fallbackStableSince = TimeSpan.Zero;
+        var visualStableFrames = 0;
         var pendingSlow = false;
-        var actionAt = origin is null ? context.Execution.Elapsed : _sentAt;
-        var readyAt = origin is null ? actionAt : actionAt + settleFor;
+        var actionAt = dragOriginAt ?? (origin is null ? context.Execution.Elapsed : _sentAt);
+        var readyAt = origin is null && dragOriginAt is null ? actionAt : actionAt + settleFor;
+        var minReadyAt = dragOriginAt is not null ? actionAt + policy.DragMinSettle
+            : origin is not null ? actionAt + policy.MinSettle : actionAt;
         var generation = context.Execution.Generation;
         var canRetry = origin is not null && allowRetry;
         var retryReason = origin is null ? "只观察，未发送动作" : allowRetry ? "尚未满足原页持续稳定条件" : "本动作禁止重复执行";
@@ -180,6 +196,9 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                 {
                     generation = context.Execution.Generation;
                     previous = null;
+                    lastMatched = null;
+                    visualStableFrames = 0;
+                    fallbackStableSince = TimeSpan.Zero;
                     canRetry = false;
                     watchCombat = false;
                     retryReason = "暂停后重新观察，不补发暂停前的动作";
@@ -187,6 +206,9 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                 if (frame.SystemTimestamp <= _after || frame.Id <= _lastId || !Fresh(frame) || !context.Execution.IsObservationCurrent(frame))
                 {
                     previous = null;
+                    lastMatched = null;
+                    visualStableFrames = 0;
+                    fallbackStableSince = TimeSpan.Zero;
                     canRetry = false;
                     retryReason = "出现过期或重复帧，不补点";
                     await context.Execution.DelayAsync(timing.PollInterval, deadline.Token);
@@ -203,7 +225,15 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                 var ui = await recognizer.ObserveAsync(frame, deadline.Token);
                 deadline.Token.ThrowIfCancellationRequested();
                 await context.Execution.WaitAsync(deadline.Token);
-                if (!context.Execution.IsObservationCurrent(frame)) { previous = null; canRetry = false; continue; }
+                if (!context.Execution.IsObservationCurrent(frame))
+                {
+                    previous = null;
+                    lastMatched = null;
+                    visualStableFrames = 0;
+                    fallbackStableSince = TimeSpan.Zero;
+                    canRetry = false;
+                    continue;
+                }
                 var current = new ObservedUi(frame, ui);
                 LastObservedUi = current;
                 if (ui.Page != DailyPage.Menu) _menu.Clear();
@@ -226,7 +256,9 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                 {
                     canRetry = false;
                     previous = current;
-                    stableSince = frame.SystemTimestamp;
+                    lastMatched = current;
+                    fallbackStableSince = frame.SystemTimestamp;
+                    visualStableFrames = 1;
                     pendingSlow = true;
                     _after = Now;
                     context.Diagnostic?.Invoke($"{step} 静止菜单识别耗时较长，等待独立新帧确认 {ui.Page}");
@@ -238,48 +270,93 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                     if (previous is null || !Same(previous, current) || context.Input.HasObservationFocus(frame) == false)
                     {
                         previous = null;
+                        lastMatched = null;
+                        visualStableFrames = 0;
+                        fallbackStableSince = TimeSpan.Zero;
                         continue;
                     }
                 }
-                if (Fresh(frame) && (ui.Page != DailyPage.Unknown || pages.Contains(DailyPage.Unknown)) && context.Execution.Elapsed >= readyAt)
+                var elapsed = context.Execution.Elapsed;
+                var pastFallbackSettle = elapsed >= readyAt;
+                var targetReady = ui.Page != DailyPage.Unknown && pages.Contains(ui.Page) && (target is null || ui.Has(target));
+                // 带 accept 的操作由调用方明确校验结果状态，画面视觉静止后即可校验，无需额外等待 MinSettle 或 SettleTimeout；
+                // 仅在调用方显式指定 settle 等待时长（如餐桌喂食接受饱腹值不变）时保留 readyAt 门槛。
+                var canEarlyVisual = policy.AllowVisualEarlySettle && targetReady && !ui.SuspectedTransition && !explicitSettle
+                    && (accept is not null
+                        || elapsed >= minReadyAt
+                            && (dragOriginAt is not null
+                                || origin is null
+                                || ui.Page != origin.Ui.Page
+                                || (target is not null && !origin.Ui.Has(target))
+                                || origin.Ui.EvidenceKey != ui.EvidenceKey));
+                if (Fresh(frame) && (ui.Page != DailyPage.Unknown || pages.Contains(DailyPage.Unknown)) && (pastFallbackSettle || canEarlyVisual))
                 {
-                    var reuseMenu = origin is null && accept is null && ui.Page == DailyPage.Menu && pages.Contains(ui.Page)
+                    var reuseMenu = origin is null && dragOriginAt is null && accept is null && ui.Page == DailyPage.Menu && pages.Contains(ui.Page)
                         && (target is null || ui.Has(target)) && _menu.CanReuse(frame, context.Execution);
-                    if (!reuseMenu && (previous is null || !(pages.Contains(ui.Page) ? SameResult(previous, current, target) : Same(previous, current))))
+                    var matchedPrevious = previous is not null
+                        && (pages.Contains(ui.Page) ? SameResult(previous, current, target) : Same(previous, current));
+                    if (!reuseMenu && !matchedPrevious)
                     {
                         previous = current;
-                        stableSince = frame.SystemTimestamp;
+                        lastMatched = current;
+                        fallbackStableSince = pastFallbackSettle ? frame.SystemTimestamp : TimeSpan.Zero;
+                        visualStableFrames = 1;
                     }
-                    else if (reuseMenu || frame.SystemTimestamp - stableSince >= timing.StableDuration)
+                    else
                     {
-                        if (pages.Contains(ui.Page) && (target is null || ui.Has(target)))
+                        if (pastFallbackSettle && fallbackStableSince == TimeSpan.Zero)
+                            fallbackStableSince = frame.SystemTimestamp;
+                        if (lastMatched is not null && IsVisuallySettled(lastMatched, current, target, quiescenceRegion, policy))
+                            visualStableFrames++;
+                        else
+                            visualStableFrames = 1;
+                        lastMatched = current;
+
+                        var visualSettled = (canEarlyVisual || (policy.AllowVisualEarlySettle && pastFallbackSettle && targetReady && !ui.SuspectedTransition && accept is not null))
+                            && visualStableFrames >= policy.RequiredStableFrames;
+                        var fallbackSettled = pastFallbackSettle && (reuseMenu
+                            || fallbackStableSince != TimeSpan.Zero && frame.SystemTimestamp - fallbackStableSince >= timing.StableDuration);
+                        if (visualSettled || fallbackSettled)
                         {
-                            var accepted = accept is null || await accept(current, deadline.Token);
-                            deadline.Token.ThrowIfCancellationRequested();
-                            await context.Execution.WaitAsync(deadline.Token);
-                            // accept may OCR and legitimately take more than Fresh(<1s). The frame
-                            // was already Fresh when this stable window started; do not discard a
-                            // successful read just because the clock moved. SendAsync still requires
-                            // Fresh before any click.
-                            if (accepted && context.Execution.IsObservationCurrent(frame))
+                            if (pages.Contains(ui.Page) && (target is null || ui.Has(target)))
                             {
-                                if (ui.Page == DailyPage.Menu) _menu.Remember(frame, context.Execution);
-                                return current;
+                                var accepted = accept is null || await accept(current, deadline.Token);
+                                deadline.Token.ThrowIfCancellationRequested();
+                                await context.Execution.WaitAsync(deadline.Token);
+                                // accept may OCR and legitimately take more than Fresh(<1s). The frame
+                                // was already Fresh when this stable window started; do not discard a
+                                // successful read just because the clock moved. SendAsync still requires
+                                // Fresh before any click.
+                                if (accepted && context.Execution.IsObservationCurrent(frame))
+                                {
+                                    if (ui.Page == DailyPage.Menu) _menu.Remember(frame, context.Execution);
+                                    return current;
+                                }
                             }
-                        }
-                        if (canRetry && unchanged && context.Execution.Elapsed - actionAt >= timing.RetryDelay)
-                        {
-                            canRetry = false;
-                            retryReason = "已重试1/1，次数用尽";
-                            context.Log($"{step}：页面仍未切换，再试一次");
-                            try { await SendAsync(current, actionTarget, step, deadline.Token, offsetY, permitRefresh: false); }
-                            catch (ObservationInvalidatedException) { retryReason = "暂停打断补点，取消重试并重新观察结果"; }
-                            readyAt = _sentAt + settleFor;
-                            previous = null;
+                            if (pastFallbackSettle && canRetry && unchanged && elapsed - actionAt >= timing.RetryDelay)
+                            {
+                                canRetry = false;
+                                retryReason = "已重试1/1，次数用尽";
+                                context.Log($"{step}：页面仍未切换，再试一次");
+                                try { await SendAsync(current, actionTarget, step, deadline.Token, offsetY, permitRefresh: false); }
+                                catch (ObservationInvalidatedException) { retryReason = "暂停打断补点，取消重试并重新观察结果"; }
+                                readyAt = _sentAt + settleFor;
+                                minReadyAt = _sentAt + policy.MinSettle;
+                                previous = null;
+                                lastMatched = null;
+                                visualStableFrames = 0;
+                                fallbackStableSince = TimeSpan.Zero;
+                            }
                         }
                     }
                 }
-                else previous = null;
+                else
+                {
+                    previous = null;
+                    lastMatched = null;
+                    visualStableFrames = 0;
+                    fallbackStableSince = TimeSpan.Zero;
+                }
                 var delay = early && timing.PollInterval > TimeSpan.FromMilliseconds(60) ? TimeSpan.FromMilliseconds(60) : timing.PollInterval;
                 using var stableMenu = previous is not null && !watchCombat && !canRetry && origin is null &&
                     accept is null && pages.Contains(ui.Page) && Fresh(frame) && delay.TotalMilliseconds >= 300 &&
@@ -548,6 +625,59 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
             }
         }
         throw new UiStepException("任务收尾超过已知页面路径上限，停止操作");
+    }
+
+    private static bool IsVisuallySettled(ObservedUi earlier, ObservedUi current, string? target,
+        PixelRegion? quiescenceRegion, SettlePolicy policy)
+    {
+        if (quiescenceRegion is { } band && !FrameStability.IsQuiescent(earlier.Frame, current.Frame, band))
+            return false;
+
+        var anchors = KeyAnchors(current.Ui, target);
+        if (anchors.Count > 0)
+        {
+            if (!FrameStability.AreAnchorsConverged(earlier.Ui.Targets, current.Ui.Targets, anchors, policy.MaxAnchorDriftPixels))
+                return false;
+            foreach (var key in anchors)
+            {
+                if (!current.Ui.Targets.TryGetValue(key, out var center)) continue;
+                if (FrameStability.AnchorRegion(current.Frame, center) is { } roi
+                    && !FrameStability.IsQuiescent(earlier.Frame, current.Frame, roi))
+                    return false;
+            }
+            return true;
+        }
+
+        // 无显式目标锚点时，检查页面中央 UI 区域是否已静止。
+        var centerBand = new PixelRegion(current.Frame.Width / 4, current.Frame.Height / 4,
+            current.Frame.Width / 2, current.Frame.Height / 2);
+        return FrameStability.IsQuiescent(earlier.Frame, current.Frame, centerBand);
+    }
+
+    private static List<string> KeyAnchors(DailyUiObservation ui, string? target)
+    {
+        var keys = new List<string>(2);
+        if (target is not null && ui.Targets.ContainsKey(target)) keys.Add(target);
+        var title = ui.Page switch
+        {
+            DailyPage.HomeCenter => "home-title",
+            DailyPage.Buildings => "buildings-title",
+            DailyPage.OrderBoard => "order-title",
+            DailyPage.ShinyTreasure => "shiny-title",
+            DailyPage.DiningTable => "dining-title",
+            DailyPage.Mail => "mail-title",
+            DailyPage.Ranch => "ranch-management",
+            DailyPage.Hatchery => "title",
+            DailyPage.HomeProduction => "close",
+            DailyPage.Menu => "menu-mail",
+            _ => null
+        };
+        if (title is not null && ui.Targets.ContainsKey(title) && !keys.Contains(title)) keys.Add(title);
+        if (keys.Count == 0 && ui.Targets.Count > 0)
+        {
+            foreach (var key in ui.Targets.Keys) { keys.Add(key); break; }
+        }
+        return keys;
     }
 
     private static bool Near(ClientPoint left, ClientPoint right) => Math.Abs(left.X - right.X) <= 6 && Math.Abs(left.Y - right.Y) <= 6;

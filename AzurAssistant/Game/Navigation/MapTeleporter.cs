@@ -263,7 +263,7 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
             {
                 var previous = current.Page;
                 await SendKey(current, o => o.Page == previous, GameKey.Escape, "返回游戏场景");
-                await context.Execution.DelayAsync(timing.ActionSettle, token);
+                await context.Execution.DelayAsync(timing.SettleTimeout, token);
                 current = await Read(o => o.Page != NavigationPage.Unknown && o.Page != previous, "确认游戏场景已恢复");
             }
             if (Inside(current))
@@ -274,14 +274,14 @@ public sealed class MapTeleporter(TaskContext context, INavigationRecognizer rec
             if (Outside(current))
             {
                 await SendKey(current, Outside, GameKey.HomePortal, "按 H 进入家园");
-                await context.Execution.DelayAsync(timing.ActionSettle, token);
+                await context.Execution.DelayAsync(timing.SettleTimeout, token);
                 current = await Read(Prompt, "确认进入家园弹窗");
             }
             if (!Prompt(current)) throw new NavigationException("未确认进入家园提示，停止家园传送。");
             await session.ActAsync(current, Prompt, (o, ct) => context.Input.ClickMenuAsync(o.Frame, o.TeleportButton!.Value, ct, FrameSnapshot.NavigationInputMaxAge),
                 "确认进入家园", token, observeForInput: recognizer.ObserveHomePortalAsync);
             issued?.Invoke();
-            await context.Execution.DelayAsync(timing.ActionSettle, token);
+            await context.Execution.DelayAsync(timing.SettleTimeout, token);
         }
         await Read(Inside, "确认已进入家园", recognizer.TeleportArrivalTimeout?.TotalSeconds ?? 60);
         context.Log("已传送到家园");

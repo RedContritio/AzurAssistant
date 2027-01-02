@@ -156,7 +156,7 @@ internal sealed partial class CommissionSession(TaskContext context, ICommission
             return await PageAsync(confirm, token, destination);
         }
 
-        await recovery.ObserveAfterInputAsync(context, sent.Source.Frame, timing.ActionSettle, token);
+        await recovery.ObserveAfterInputAsync(context, sent.Source.Frame, timing.SettleTimeout, token);
         _after = Now;
         return await WaitAsync(confirm, ui => ui.Page == destination, token, observeEntry: (current, ct) =>
             current.Ui.Page == sent.Source.Ui.Page && sent.Generation == context.Execution.Generation
@@ -233,7 +233,7 @@ internal sealed partial class CommissionSession(TaskContext context, ICommission
             return context.Input.DragMenuAsync(current.Frame, start, to, token, dragFrameAge);
         }
         var sent = await PerformAsync(fresh, step, token, Drag, dragFrameAge);
-        await SettleAsync(token);
+        await SettleAsync(token, isDrag: true);
         return (sent.Source, true);
     }
     private async Task<(CommissionFrame Source, long Generation)> PerformAsync(CommissionFrame source, string step, CancellationToken token, Func<CommissionFrame, Task> action,
@@ -259,8 +259,14 @@ internal sealed partial class CommissionSession(TaskContext context, ICommission
             catch (ObservationInvalidatedException error) { refreshExpired = error.ExpiredBeforeInput; }
         }
     }
-    private async Task SettleAsync(CancellationToken token, TimeSpan? delay = null)
-    { await context.Execution.DelayAsync(delay ?? timing.ActionSettle, token); _after = Now; }
+    private async Task SettleAsync(CancellationToken token, TimeSpan? delay = null, bool isDrag = false)
+    {
+        if (delay is { } explicitDelay)
+            await context.Execution.DelayAsync(explicitDelay, token);
+        else
+            await SettlePolicy.WaitVisualAsync(context, timing.SettleTimeout, timing.PollInterval, token, isDrag: isDrag);
+        _after = Now;
+    }
     private void CheckIdentity(FrameSnapshot frame)
     {
         _identity ??= frame;

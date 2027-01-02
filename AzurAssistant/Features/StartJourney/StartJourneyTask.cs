@@ -133,7 +133,7 @@ public sealed class StartJourneyTask(IJourneyRecognizer recognizer, TimeSpan? re
                         incompleteBatchPanel = false;
                         loginClosed = canRetry = false;
                         previous = null;
-                        readyAt = context.Execution.Elapsed + pace.ActionSettle;
+                        readyAt = context.Execution.Elapsed + pace.SettleTimeout;
                         context.Log("已确认登录领取后的特殊奖励展示返回");
                     }
                     viewport = frame;
@@ -194,7 +194,7 @@ public sealed class StartJourneyTask(IJourneyRecognizer recognizer, TimeSpan? re
                             updateClicks++;
                             updateViewport = (frame, context.Execution.Generation);
                             canRetry = false;
-                            var confirmationBudget = pace.ActionSettle + pace.StableDuration + pace.RetryDelay + TimeSpan.FromSeconds(1);
+                            var confirmationBudget = pace.SettleTimeout + pace.StableDuration + pace.RetryDelay + TimeSpan.FromSeconds(1);
                             deadline.CancelAfter(confirmationBudget < updateBudget ? confirmationBudget : updateBudget);
                             continue;
                         }
@@ -256,7 +256,7 @@ public sealed class StartJourneyTask(IJourneyRecognizer recognizer, TimeSpan? re
                                     menuDismissed = true;
                                     after = Now;
                                     previous = null;
-                                    readyAt = context.Execution.Elapsed + pace.ActionSettle;
+                                    readyAt = context.Execution.Elapsed + pace.SettleTimeout;
                                     context.Log("已确认主菜单，返回大世界观察登录奖励");
                                 }
                                 continue;
@@ -288,7 +288,7 @@ public sealed class StartJourneyTask(IJourneyRecognizer recognizer, TimeSpan? re
                                     : $"已确认本批 {batch.Count} 张登录奖励卡片全部勾选");
                             }
                             if ((claimVerified && giftDismissed && cardVerifiedAt is { } checkedAt
-                                 && context.Execution.Elapsed - checkedAt >= pace.ActionSettle)
+                                 && context.Execution.Elapsed - checkedAt >= pace.SettleTimeout)
                                 || (selectedCard is null && observed.LoginRewardComplete && observed.ClaimPoint is null))
                             {
                                 if (observed.ClosePoint is not { } close) break;
@@ -362,7 +362,7 @@ public sealed class StartJourneyTask(IJourneyRecognizer recognizer, TimeSpan? re
                         after = Now;
                         previous = null;
                         actionAt = context.Execution.Elapsed;
-                        readyAt = actionAt + pace.ActionSettle;
+                        readyAt = actionAt + pace.SettleTimeout;
                         actionSource = observed;
                         actionPoint = point;
                         actionName = action;

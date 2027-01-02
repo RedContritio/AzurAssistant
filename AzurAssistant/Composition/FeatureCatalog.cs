@@ -118,7 +118,7 @@ public sealed class FeatureCatalog : IDisposable
         var realtime = RealtimeTiming.ForMode(!settings.LowPerformanceMode);
         return daily
             ? new ExtraRewardTask(task, _dailyTemplates.Value, response.Scale(DailyUiTiming.Default.PollInterval),
-                response.Scale(DailyUiTiming.Default.StableDuration), response.Scale(DailyUiTiming.Default.ActionSettle))
+                response.Scale(DailyUiTiming.Default.StableDuration), response.Scale(DailyUiTiming.Default.SettleTimeout))
             : new ExtraRewardTask(task, _dailyTemplates.Value, response.Scale(realtime.PollInterval),
                 afterClick: response.Scale(realtime.DialogueCooldown), singleObservation: !settings.LowPerformanceMode);
     }
@@ -147,7 +147,7 @@ public sealed class FeatureCatalog : IDisposable
     {
         var defaults = DailyUiTiming.Default;
         return new DailyUiTiming(response.Scale(defaults.StepTimeout), response.Scale(defaults.PollInterval),
-            response.Scale(defaults.ActionSettle))
+            response.Scale(defaults.SettleTimeout))
         {
             StableDuration = response.Scale(defaults.StableDuration),
             RetryDelay = response.Scale(defaults.RetryDelay),
