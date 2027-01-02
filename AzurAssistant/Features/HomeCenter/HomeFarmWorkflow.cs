@@ -74,7 +74,7 @@ internal sealed class HomeFarmWorkflow(UiNavigator navigator)
                     attempt == 0 ? "第一次一键添加种子" : "第二次一键添加种子",
                     token, allowRetry: false,
                     accept: (current, _) => Task.FromResult(current.Ui.Page == DailyPage.SeedWarehouse),
-                    settle: DailyUiTiming.Default.SettleTimeout,
+                    settle: navigator.SettleTimeout,
                     pages: [DailyPage.SeedWarehouse]);
             }
             catch (UiStepException clickError)

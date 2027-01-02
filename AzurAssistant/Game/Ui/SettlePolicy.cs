@@ -71,6 +71,7 @@ internal readonly record struct SettlePolicy(
         deadline.CancelAfter(remainingBudget);
 
         var after = Now;
+        var generation = context.Execution.Generation;
         FrameSnapshot? previous = null;
         var stableFrames = 0;
 
@@ -81,6 +82,12 @@ internal readonly record struct SettlePolicy(
                 var frame = await context.Frames.ReadAfterAsync(after, deadline.Token);
                 await context.Execution.WaitAsync(deadline.Token);
                 if (frame.SystemTimestamp > after) after = frame.SystemTimestamp;
+                if (generation != context.Execution.Generation)
+                {
+                    generation = context.Execution.Generation;
+                    previous = null;
+                    stableFrames = 0;
+                }
                 if (!context.Execution.IsObservationCurrent(frame))
                 {
                     previous = null;
@@ -92,12 +99,14 @@ internal readonly record struct SettlePolicy(
                     continue;
                 }
 
-                if (previous is not null && previous.SameViewport(frame))
+                if (previous is not null && context.Execution.IsObservationCurrent(previous) && previous.SameViewport(frame))
                 {
                     if (frame.SystemTimestamp - previous.SystemTimestamp < policy.MinFrameGap)
                     {
                         var waitGap = policy.MinFrameGap - (frame.SystemTimestamp - previous.SystemTimestamp);
                         await context.Execution.DelayAsync(waitGap, deadline.Token);
+                        var gapNow = Now;
+                        if (gapNow > after) after = gapNow;
                         continue;
                     }
                     var roi = region ?? new PixelRegion(frame.Width / 6, frame.Height / 6,

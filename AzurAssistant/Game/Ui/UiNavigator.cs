@@ -28,6 +28,7 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
     internal void ForgetFailedActions(DailyPage page) => _failedActions.RemoveWhere(entry => entry.Page == page);
     internal void ForgetFailedAction(DailyPage page, string? target) => _failedActions.Remove((page, target));
     internal void Log(string message) => context.Log(message);
+    internal TimeSpan SettleTimeout => timing.SettleTimeout;
     private static TimeSpan Now => TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
     private static bool Fresh(FrameSnapshot frame) => Now - frame.SystemTimestamp is var age && age >= TimeSpan.Zero && age < TimeSpan.FromSeconds(1);
     internal TimeSpan? LastSendFrameAge { get; private set; }
@@ -127,9 +128,10 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
         var draggedAt = context.Execution.Elapsed;
         context.Log(step);
         var policy = SettlePolicy.ForMode(context.Execution.LowPerformance);
-        if (policy.AllowVisualEarlySettle)
+        var minDrag = policy.DragMinSettle < timing.SettleTimeout ? policy.DragMinSettle : timing.SettleTimeout;
+        if (policy.AllowVisualEarlySettle && minDrag < timing.SettleTimeout)
         {
-            await context.Execution.DelayAsync(policy.DragMinSettle, token);
+            await context.Execution.DelayAsync(minDrag, token);
             _after = Now;
             var dragBand = FrameStability.DragBandRegion(source.Frame, from, to);
             return await WaitCoreAsync(step + "后确认页面", token, null, [page, .. revealedPages],
