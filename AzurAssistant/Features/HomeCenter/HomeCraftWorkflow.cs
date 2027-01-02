@@ -442,10 +442,10 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         List<string> skipped, CancellationToken token)
     {
         var list = HomeCraftCatalog.ListRegion(building);
-        UiStepException? last = null;
-        for (var attempt = 0; attempt < 2; attempt++)
+        Exception? last = null;
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            var step = attempt == 0 ? "重新观察制作页后再选择配方" : "识别帧已过期，再次观察制作页后重试选择配方";
+            var step = attempt == 0 ? "重新观察制作页后再选择配方" : "识别帧已失效或过期，再次观察制作页后重试选择配方";
             production = attempt == 0
                 ? await EnsureFreshProductionAsync(production, step, token)
                 : await navigator.WaitAsync(step, token, "close", DailyPage.HomeProduction);
@@ -486,7 +486,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
             {
                 context.Log($"新鲜画面上未能重新确认「{recipe}」的位置，不再沿用上一帧坐标");
                 listCache = null;
-                if (attempt == 0) continue;
+                if (attempt < 2) continue;
                 skipped.Add("未找到" + recipe);
                 context.Log($"未找到「{recipe}」；{SaveProductionShot(production, building.Name, recipe, "not-found")}");
                 return (production, listCache);
@@ -499,6 +499,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                 return (production, listCache);
             }
             var recipeTarget = "recipe:" + building.RecipeKey(recipe);
+            navigator.ForgetFailedAction(DailyPage.HomeProduction, recipeTarget);
             var withTarget = WithTarget(production, recipeTarget, located.Value.Point);
             var confirmTimeout = TimeSpan.FromSeconds(10);
             string? lastDetail = null;
@@ -511,6 +512,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                 => $"确认配方「{recipe}」结束，已耗时 {Elapsed()}，结果={result}；{navigator.DescribeLastSend()}；详情 OCR={DetailText()}";
             try
             {
+                // 合成目标 "recipe:*" 不由识别器产出，必须禁用 allowSourceRefresh，避免点击节流触发 ObservationInvalidatedException 时死等 15 秒。
                 var confirmed = await navigator.TransitionAsync(withTarget, recipeTarget, "选择配方「" + recipe + "」", token,
                     accept: async (current, ct) =>
                     {
@@ -526,11 +528,21 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                         return ok;
                     },
                     timeout: confirmTimeout,
+                    allowSourceRefresh: false,
                     pages: [DailyPage.HomeProduction]);
                 context.Log($"确认配方「{recipe}」结束，已耗时 {Elapsed()}，结果=成功；{navigator.DescribeLastSend()}；详情 OCR={DetailText()}");
                 return (confirmed, listCache);
             }
-            catch (UiStepException ex) when (ex.Message.Contains("识别帧已过期", StringComparison.Ordinal) && attempt == 0)
+            catch (ObservationInvalidatedException ex) when (!navigator.LastSendClickIssued)
+            {
+                last = ex;
+                if (attempt < 2)
+                {
+                    context.Log("选择配方前观察失效（节流/刷新），重新取帧后再试；" + EndNote("观察失效，将重试"));
+                    continue;
+                }
+            }
+            catch (UiStepException ex) when (ex.Message.Contains("识别帧已过期", StringComparison.Ordinal) && attempt < 2)
             {
                 context.Log("选择配方时识别帧已过期，重新取帧后再试一次；" + EndNote("识别帧已过期，将重试"));
                 last = ex;
@@ -727,14 +739,16 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
     private Func<ObservedUi, CancellationToken, Task<bool>> CreateMaxAccept(FrameSnapshot fallbackBeforeFrame, PixelRegion qtyRegion)
     {
         TimeSpan? firstObservedAt = null;
+        FrameSnapshot? lastSendFrame = null;
         var generation = context.Execution.Generation;
         return (current, _) =>
         {
             if (current.Ui.Page != DailyPage.HomeProduction || !navigator.LastSendClickIssued)
                 return Task.FromResult(false);
-            if (generation != context.Execution.Generation)
+            if (generation != context.Execution.Generation || !ReferenceEquals(lastSendFrame, navigator.LastSendFrame))
             {
                 generation = context.Execution.Generation;
+                lastSendFrame = navigator.LastSendFrame;
                 firstObservedAt = null;
             }
             var reference = navigator.LastSendFrame ?? fallbackBeforeFrame;
