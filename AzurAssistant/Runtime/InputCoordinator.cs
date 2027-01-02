@@ -116,7 +116,9 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
             {
                 // 绝不在持有 EnterActionAsync 期间调用 _execution.DelayAsync，避免暂停/帧中断引发 AB-BA 死锁。
                 await Task.Delay(PostClickParkDelay, token);
-                if (_disposed || token.IsCancellationRequested || !_execution.IsObservationCurrent(frame)) return;
+                if (_disposed || token.IsCancellationRequested || !_execution.IsObservationCurrent(frame)
+                    || (_execution is TaskPauseController pause && pause.IsPauseOrInterruptionPending))
+                    return;
                 await backend.MovePointerToAsync(frame, park, token);
             }
             catch (Exception error) when (error is NotSupportedException or InputUnavailableException

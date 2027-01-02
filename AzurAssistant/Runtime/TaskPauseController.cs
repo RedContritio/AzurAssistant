@@ -46,6 +46,7 @@ public sealed class TaskPauseController : TaskExecution, IDisposable
     }
 
     public bool IsPaused { get { lock (_gate) return _paused && !_ended; } }
+    internal bool IsPauseOrInterruptionPending { get { lock (_gate) return _pauseRequested || _paused || _frameInterrupted || _ended || _finishing; } }
     public override TimeSpan Elapsed { get { lock (_gate) return ElapsedLocked(); } }
     public override int Generation { get { lock (_gate) return _generation; } }
     public override bool IsObservationCurrent(FrameSnapshot observation)
