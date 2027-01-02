@@ -95,14 +95,14 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
         internal static ClientPoint ChooseParkPoint(FrameSnapshot frame, ClientPoint clicked)
         {
             var topY = Math.Clamp(Math.Min(16, Math.Max(1, frame.Height / 60)), 0, Math.Max(0, frame.Height - 1));
+            // 顶部 1/3 与 2/3（1080p 下为 640 与 1280）处于全仓库模板零命中空白带，避开顶部居中标题/标签与左侧横幅/悬浮球。
             var primary = new ClientPoint(
-                Math.Clamp(frame.Width / 2, 0, Math.Max(0, frame.Width - 1)),
+                Math.Clamp(frame.Width / 3, 0, Math.Max(0, frame.Width - 1)),
                 topY);
             if (Math.Abs(clicked.X - primary.X) > 80 || Math.Abs(clicked.Y - primary.Y) > 80)
                 return primary;
-            // 回退点同样留在顶部空白边缘（避开左侧特殊副本横幅与云游戏左侧悬浮球）。
             return new ClientPoint(
-                Math.Clamp(frame.Width / 4, 0, Math.Max(0, frame.Width - 1)),
+                Math.Clamp(frame.Width * 2 / 3, 0, Math.Max(0, frame.Width - 1)),
                 topY);
         }
 

@@ -489,18 +489,25 @@ public sealed class KiboAtlasScreenDriver(
             return true;
 
         // 拖动未产生位移或后端不支持拖动时，使用滚轮兜底（滚轮上滑 = +1 向下翻页）。
+        var anchorX = before.Count > 0 ? before[before.Count / 2].CenterX : strip.DragToX;
+        var anchorY = (strip.TopY + strip.BottomY) / 2;
         if (!dragSupported)
         {
-            var anchorX = before.Count > 0 ? before[before.Count / 2].CenterX : strip.DragToX;
-            var anchorY = (strip.TopY + strip.BottomY) / 2;
             await ClickAsync(new KiboAtlasPoint(anchorX, anchorY),
                 frame => DetectPage(frame) == KiboAtlasPage.Detail, token);
+        }
+        try
+        {
             await ActAsync("移至底部卡片栏以滚轮翻页", async frame =>
             {
                 if (DetectPage(frame) != KiboAtlasPage.Detail)
                     throw new InputUnavailableException("滚轮翻页前画面已离开详情页。");
                 await context.Input.MoveMenuPointerToAsync(frame, new ClientPoint(anchorX, anchorY), token);
             }, token);
+        }
+        catch (NotSupportedException)
+        {
+            // 部分后端不支持独立移位时直接进入滚轮尝试。
         }
 
         context.Log("拖动底部栏未产生明显位移，改用滚轮兜底翻页");
