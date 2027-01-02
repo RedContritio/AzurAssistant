@@ -14,14 +14,20 @@ internal sealed class HatcheryRecognizer(IDailyUiRecognizer daily, TemplateCatal
     {
         token.ThrowIfCancellationRequested();
         var targets = new Dictionary<string, ClientPoint>();
+        var targetScores = new Dictionary<string, double>();
         bool Find(string id)
         {
-            if (templates.Match(frame, id) is not { } hit) return false;
+            if (templates.Match(frame, id, out var score) is not { } hit) return false;
             targets[id] = hit.Center;
+            targetScores[id] = score;
             return true;
         }
         DailyUiObservation Page(DailyPage page) => new(page, targets)
-            { EvidenceKey = string.Join(",", targets.Keys), Diagnostic = string.Join("、", targets.Keys) };
+        {
+            EvidenceKey = string.Join(",", targets.Keys),
+            Diagnostic = string.Join("、", targets.Keys),
+            TargetScores = targetScores
+        };
 
         if (Find("confirm-card-depleted"))
             return Page(Find("confirm-card-cancel") ? DailyPage.HatchCardDepleted : DailyPage.Unknown);
@@ -31,6 +37,7 @@ internal sealed class HatcheryRecognizer(IDailyUiRecognizer daily, TemplateCatal
             return Page(cost && question && Find("confirm") ? DailyPage.HatchConfirmation : DailyPage.Unknown);
         if (Find("pet-close") && Find("pet-actions")) return Page(DailyPage.HatchedPet);
         targets.Clear();
+        targetScores.Clear();
         if (Find("title"))
         {
             Find("close");
@@ -41,7 +48,11 @@ internal sealed class HatcheryRecognizer(IDailyUiRecognizer daily, TemplateCatal
             {
                 var box = new PixelRegion(286, 550 + row * 99, 143, 92);
                 foreach (var state in SlotStates)
-                    if (templates.Match(frame, state, box) is { } found) targets[$"{state}-{row}"] = found.Center;
+                    if (templates.Match(frame, state, out var stateScore, box) is { } found)
+                    {
+                        targets[$"{state}-{row}"] = found.Center;
+                        targetScores[$"{state}-{row}"] = stateScore;
+                    }
             }
             ReadEggs(frame, targets);
             return Page(DailyPage.Hatchery);
@@ -49,6 +60,8 @@ internal sealed class HatcheryRecognizer(IDailyUiRecognizer daily, TemplateCatal
         var observed = await daily.ObserveAsync(frame, token);
         if (observed.Page != DailyPage.Buildings || !observed.Has("buildings-production")) return observed;
         foreach (var pair in observed.Targets) targets.Add(pair.Key, pair.Value);
+        if (observed.TargetScores is not null)
+            foreach (var pair in observed.TargetScores) targetScores[pair.Key] = pair.Value;
         buildings.ReadLayout(frame, targets);
         return Page(DailyPage.Buildings);
     }

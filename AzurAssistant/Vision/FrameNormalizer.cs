@@ -39,7 +39,7 @@ internal static class FrameNormalizer
         if (width <= 0 || height <= 0 || stride < checked(width * 4) ||
             source.Length < checked((height - 1) * stride + width * 4))
             throw new InvalidOperationException("客户区裁剪数据或行跨度异常。");
-        var pixels = new byte[ReferenceWidth * ReferenceHeight * 4];
+        var pixels = GC.AllocateUninitializedArray<byte>(checked(ReferenceWidth * ReferenceHeight * 4));
         fixed (byte* origin = source)
         fixed (byte* destination = pixels)
         {

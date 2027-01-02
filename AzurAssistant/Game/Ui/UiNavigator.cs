@@ -44,6 +44,10 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
     public async Task<ObservedUi> WaitAsync(string step, CancellationToken token, string? target = null, params DailyPage[] pages)
         => await WaitCoreAsync(step, token, target, pages);
 
+    public async Task<ObservedUi> WaitUntilAsync(string step, CancellationToken token,
+        Func<ObservedUi, CancellationToken, Task<bool>> accept, params DailyPage[] pages)
+        => await WaitCoreAsync(step, token, null, pages, accept: accept);
+
     // One fresh observation, without the stable-page window used by WaitAsync.
     public async Task<ObservedUi> ObserveFreshAsync(string step, CancellationToken token, TimeSpan? timeout = null)
     {
