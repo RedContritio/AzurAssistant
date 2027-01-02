@@ -101,6 +101,7 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
         var switchSuccesses = 0;
         var switchFailures = 0;
         var noChangeStarts = 0;
+        int? lastMaxQuantity = null;
 
         MillRecipeOutcome Finish(string reason, bool complete = false)
             => new(produced, switchAttempts, switchSuccesses, switchFailures, reason, complete);
@@ -194,6 +195,7 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
                     }
                     switchSuccesses++;
                     switched = true;
+                    lastMaxQuantity = null;
                     io.Log($"切档成功且新档 X≥U（X={reading.Owned} ≥ U={reading.UnitCost}）→ 继续造（回到循环开头重读）");
                     break;
                 }
@@ -205,34 +207,45 @@ internal sealed class MillCraftEngine(MillCraftIo io, string recipe, int limit)
                 continue;
             }
 
-            // X ≥ U（至少能做一份）→ 点 MAX，Y 自动调整为最大可制作数量所需；重读 Q/X/Y 确认。
-            var beforeMax = reading;
-            var afterMax = await io.ClickMax(reading, token);
-            if (afterMax is null)
+            // X ≥ U（至少能做一份）：若本轮仍保持上一轮 MAX 后的批量且原料足够（X≥Y），直接开始生产，跳过重复点 MAX。
+            var skipMax = lastMaxQuantity is int prevMax && prevMax > 0
+                && reading.Quantity == prevMax && reading.EnoughForQuantity;
+            if (skipMax)
             {
-                io.Log($"第 {iteration} 轮：点 MAX 后重读 Q/X/Y 失败 → 该配方结束，原因=异常：MAX 后状态未识别；{io.Screenshot("mill-max-failed")}");
-                return Finish("异常：MAX 后状态未识别");
+                io.Log($"第 {iteration} 轮：数量 Q={reading.Quantity} 已保持上轮 MAX 且 X={reading.Owned}≥Y={reading.Required}，跳过重复点 MAX");
             }
-            reading = afterMax;
-            tier = reading.Tier.Length > 0 ? reading.Tier : "无品级";
-            io.Log($"第 {iteration} 轮 MAX 前后：Q {beforeMax.Quantity}→{reading.Quantity}，Y {beforeMax.Required}→{reading.Required}，X {beforeMax.Owned}→{reading.Owned}；"
-                + $"单份消耗 U=Y÷Q={reading.Required}÷{reading.Quantity}={reading.UnitCost}；"
-                + $"判定 X≥Y={(reading.EnoughForQuantity ? "是" : "否")}，X≥U={(reading.UnitCost > 0 && reading.Owned >= reading.UnitCost ? "是" : "否")}；"
-                + $"配方名(游戏内)=[{reading.Title}] id={reading.BaseRecipe} 档位={tier}");
-            if (reading.UnitCost <= 0)
+            else
             {
-                io.Log($"第 {iteration} 轮：点 MAX 后单份消耗 U 无法解析（Y={reading.Required} Q={reading.Quantity}）→ 该配方结束，原因=异常：U 解析失败；{io.Screenshot("mill-unit-invalid")}");
-                return Finish("异常：单份消耗无法解析");
-            }
-            if (!reading.EnoughForQuantity)
-            {
-                if (reading.Owned < reading.UnitCost)
+                var beforeMax = reading;
+                var afterMax = await io.ClickMax(reading, token);
+                if (afterMax is null)
                 {
-                    io.Log($"第 {iteration} 轮：点 MAX 后 X<U（X={reading.Owned} U={reading.UnitCost}）→ 回到循环开头按当前档不足处理（切档）");
-                    continue;
+                    io.Log($"第 {iteration} 轮：点 MAX 后重读 Q/X/Y 失败 → 该配方结束，原因=异常：MAX 后状态未识别；{io.Screenshot("mill-max-failed")}");
+                    return Finish("异常：MAX 后状态未识别");
                 }
-                io.Log($"第 {iteration} 轮：点 MAX 后仍 X<Y（X={reading.Owned} Y={reading.Required}）→ 该配方结束，原因=异常：MAX 后 X<Y；{io.Screenshot("mill-max-not-enough")}");
-                return Finish("异常：MAX 后 X<Y");
+                reading = afterMax;
+                tier = reading.Tier.Length > 0 ? reading.Tier : "无品级";
+                io.Log($"第 {iteration} 轮 MAX 前后：Q {beforeMax.Quantity}→{reading.Quantity}，Y {beforeMax.Required}→{reading.Required}，X {beforeMax.Owned}→{reading.Owned}；"
+                    + $"单份消耗 U=Y÷Q={reading.Required}÷{reading.Quantity}={reading.UnitCost}；"
+                    + $"判定 X≥Y={(reading.EnoughForQuantity ? "是" : "否")}，X≥U={(reading.UnitCost > 0 && reading.Owned >= reading.UnitCost ? "是" : "否")}；"
+                    + $"配方名(游戏内)=[{reading.Title}] id={reading.BaseRecipe} 档位={tier}");
+                if (reading.UnitCost <= 0)
+                {
+                    io.Log($"第 {iteration} 轮：点 MAX 后单份消耗 U 无法解析（Y={reading.Required} Q={reading.Quantity}）→ 该配方结束，原因=异常：U 解析失败；{io.Screenshot("mill-unit-invalid")}");
+                    return Finish("异常：单份消耗无法解析");
+                }
+                if (!reading.EnoughForQuantity)
+                {
+                    lastMaxQuantity = null;
+                    if (reading.Owned < reading.UnitCost)
+                    {
+                        io.Log($"第 {iteration} 轮：点 MAX 后 X<U（X={reading.Owned} U={reading.UnitCost}）→ 回到循环开头按当前档不足处理（切档）");
+                        continue;
+                    }
+                    io.Log($"第 {iteration} 轮：点 MAX 后仍 X<Y（X={reading.Owned} Y={reading.Required}）→ 该配方结束，原因=异常：MAX 后 X<Y；{io.Screenshot("mill-max-not-enough")}");
+                    return Finish("异常：MAX 后 X<Y");
+                }
+                lastMaxQuantity = reading.Quantity;
             }
             if (reading.ProductOwned >= 0 && reading.ProductOwned + reading.Quantity > limit)
                 io.Log($"第 {iteration} 轮：产物拥有 {reading.ProductOwned} + 本次可制作 {reading.Quantity} 将超过上限 {limit}，按现有口径点一次开始生产后结束");

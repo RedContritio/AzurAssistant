@@ -215,6 +215,25 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         return await session.CloseFacilityAsync(opened.Page, label, token);
     }
 
+    private sealed class RecipeListCache(FrameSnapshot frame, PixelRegion region, IReadOnlyList<TextRegion> blocks)
+    {
+        public FrameSnapshot Frame { get; } = frame;
+        public PixelRegion Region { get; } = region;
+        public IReadOnlyList<TextRegion> Blocks { get; } = blocks;
+    }
+
+    private static bool IsFrameFresh(FrameSnapshot frame, double maxAgeMs = 650)
+    {
+        var age = Stopwatch.GetElapsedTime(0) - frame.SystemTimestamp;
+        return age >= TimeSpan.Zero && age.TotalMilliseconds <= maxAgeMs;
+    }
+
+    private async Task<ObservedUi> EnsureFreshProductionAsync(ObservedUi production, string step, CancellationToken token)
+        => production.Ui.Page == DailyPage.HomeProduction && production.Ui.Has("close")
+            && IsFrameFresh(production.Frame) && context.Execution.IsObservationCurrent(production.Frame)
+            ? production
+            : await navigator.WaitAsync(step, token, "close", DailyPage.HomeProduction);
+
     private async Task<ObservedUi> ProcessOpenedProductionAsync(ObservedUi production, HomeBuilding building,
         HashSet<string> remaining, CancellationToken token)
     {
@@ -222,7 +241,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         navigator.ForgetFailedActions(DailyPage.HomeProduction);
         try
         {
-            production = await navigator.WaitAsync("标题识别后取新鲜制作页", token, "close", DailyPage.HomeProduction);
+            production = await EnsureFreshProductionAsync(production, "标题识别后取新鲜制作页", token);
             (production, var claimed) = await ClaimFinishedAsync(production, token);
             var started = 0;
             var skipped = new List<string>();
@@ -237,6 +256,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
             {
             var categoryReady = true;
             (production, categoryReady) = await SelectCategoryAsync(production, building, token);
+            RecipeListCache? listCache = null;
             if (!categoryReady)
             {
                 skipped.Add($"未确认{building.CategoryTab}分类，未查找配方");
@@ -257,7 +277,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                     context.Log("队列已满，停止本建筑后续配方");
                     break;
                 }
-                (production, var found) = await FindRecipeAsync(production, building, recipe, token);
+                (production, var found, listCache) = await FindRecipeAsync(production, building, recipe, listCache, token);
                 if (found is null)
                 {
                     skipped.Add("未找到" + recipe);
@@ -272,7 +292,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                     continue;
                 }
                 var skippedBefore = skipped.Count;
-                production = await SelectRecipeOnFreshFrameAsync(production, building, recipe, skipped, token);
+                (production, listCache) = await SelectRecipeOnFreshFrameAsync(production, building, recipe, found.Value, listCache, skipped, token);
                 if (skipped.Count > skippedBefore)
                     continue;
                 if (isMill)
@@ -334,13 +354,21 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         var tab = building.CategoryTab;
         var tabs = await ReadCategoryTabsAsync(production, tab, token);
         // 工作室 always has 「生产」; cooking / kitchen show 「近期」 once anything was crafted.
-        // In both cases the selected-tab template can land on the unselected target glyph,
-        // so "hit overlaps the target label" is not evidence that the target is already selected.
+        // Check the target tab's own orange highlight pixels before forcing a redundant click.
+        var confusedOrange = tabs.Confused is { } confusedLabel
+            && HomeCraftCatalog.InspectTabSelected(production.Frame, confusedLabel).Selected;
+        if (!confusedOrange && tabs.Target is { } targetLabel
+            && DescribeTargetCategoryOrangeSelected(production, tab, tabs, targetLabel.Point) is { } alreadyOrange)
+        {
+            context.Log(alreadyOrange);
+            production = await EnsureFreshProductionAsync(production, "已确认分类后取新鲜制作页", token);
+            return (production, true);
+        }
         var mustClick = tab == "商品" || tabs.Confused is not null;
         if (!mustClick && DescribeTargetCategorySelected(production, tab, tabs) is { } already)
         {
             context.Log(already);
-            production = await navigator.WaitAsync("已确认分类后取新鲜制作页", token, "close", DailyPage.HomeProduction);
+            production = await EnsureFreshProductionAsync(production, "已确认分类后取新鲜制作页", token);
             return (production, true);
         }
         if (mustClick)
@@ -387,7 +415,8 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
     }
 
 
-    private async Task<ObservedUi> SelectRecipeOnFreshFrameAsync(ObservedUi production, HomeBuilding building, string recipe,
+    private async Task<(ObservedUi Page, RecipeListCache? ListCache)> SelectRecipeOnFreshFrameAsync(ObservedUi production,
+        HomeBuilding building, string recipe, RecipeLabel knownLabel, RecipeListCache? listCache,
         List<string> skipped, CancellationToken token)
     {
         var list = HomeCraftCatalog.ListRegion(building);
@@ -395,40 +424,56 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         for (var attempt = 0; attempt < 2; attempt++)
         {
             var step = attempt == 0 ? "重新观察制作页后再选择配方" : "识别帧已过期，再次观察制作页后重试选择配方";
-            production = await navigator.WaitAsync(step, token, "close", DailyPage.HomeProduction);
+            production = attempt == 0
+                ? await EnsureFreshProductionAsync(production, step, token)
+                : await navigator.WaitAsync(step, token, "close", DailyPage.HomeProduction);
             if (await DetailTitleMatchesAsync(production, recipe, token))
             {
-                context.Log($"右侧详情已是「{recipe}」，不再点击配方卡，取新帧复核详情");
-                return await navigator.WaitAsync("复核已选配方详情", token, "close", DailyPage.HomeProduction);
+                context.Log($"右侧详情已是「{recipe}」，不再点击配方卡，复核详情");
+                return (production, listCache);
             }
-            var search = production;
-            var found = await FindRecipeLabelAsync(search, list, recipe, token);
-            if (found is null)
+            RecipeLabel? located = null;
+            if (listCache is { } cached && cached.Region == list)
+                located = RelocateLabelOnFreshFrame(cached.Frame, production, knownLabel, list);
+            if (located is null)
             {
-                skipped.Add("未找到" + recipe);
-                context.Log($"未找到「{recipe}」；{SaveProductionShot(production, building.Name, recipe, "not-found")}");
-                return production;
+                var search = production;
+                var (found, refreshed) = await FindRecipeLabelWithCacheAsync(search, list, recipe, null, token);
+                listCache = refreshed;
+                if (found is null)
+                {
+                    skipped.Add("未找到" + recipe);
+                    context.Log($"未找到「{recipe}」；{SaveProductionShot(production, building.Name, recipe, "not-found")}");
+                    return (production, listCache);
+                }
+                // Locating uses OCR and may age the search frame past Fresh(<1s). Refresh only when needed
+                // and re-establish the label on the click frame without a second list OCR.
+                production = await EnsureFreshProductionAsync(search, "取新鲜制作页后点击配方", token);
+                located = ReferenceEquals(search.Frame, production.Frame)
+                    ? found
+                    : RelocateLabelOnFreshFrame(search.Frame, production, found.Value, list);
             }
-            // Locating uses OCR and ages the search frame past Fresh(<1s). Take a new
-            // click frame and re-establish the label on it without a second list OCR.
-            // Do not click coordinates from the search frame unless that fresh page
-            // still has the same list or the name patch is found again.
-            production = await navigator.WaitAsync("取新鲜制作页后点击配方", token, "close", DailyPage.HomeProduction);
-            var located = RelocateLabelOnFreshFrame(search, production, found.Value, list);
+            else if (!IsFrameFresh(production.Frame))
+            {
+                var previousFrame = listCache?.Frame ?? production.Frame;
+                production = await navigator.WaitAsync("取新鲜制作页后点击配方", token, "close", DailyPage.HomeProduction);
+                located = RelocateLabelOnFreshFrame(previousFrame, production, located.Value, list);
+            }
             if (located is null)
             {
                 context.Log($"新鲜画面上未能重新确认「{recipe}」的位置，不再沿用上一帧坐标");
+                listCache = null;
                 if (attempt == 0) continue;
                 skipped.Add("未找到" + recipe);
                 context.Log($"未找到「{recipe}」；{SaveProductionShot(production, building.Name, recipe, "not-found")}");
-                return production;
+                return (production, listCache);
             }
             var relocatedDimmed = HomeCraftCatalog.InspectRecipeDimmed(production.Frame, located.Value);
             if (relocatedDimmed.Dimmed)
             {
                 skipped.Add(recipe + "变暗，当前不可制作");
                 context.Log($"跳过「{recipe}」：配方变暗，当前不可制作，不点击；{relocatedDimmed.Describe()}");
-                return production;
+                return (production, listCache);
             }
             var recipeTarget = "recipe:" + building.RecipeKey(recipe);
             var withTarget = WithTarget(production, recipeTarget, located.Value.Point);
@@ -460,7 +505,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                     timeout: confirmTimeout,
                     pages: [DailyPage.HomeProduction]);
                 context.Log($"确认配方「{recipe}」结束，已耗时 {Elapsed()}，结果=成功；{navigator.DescribeLastSend()}；详情 OCR={DetailText()}");
-                return confirmed;
+                return (confirmed, listCache);
             }
             catch (UiStepException ex) when (ex.Message.Contains("识别帧已过期", StringComparison.Ordinal) && attempt == 0)
             {
@@ -472,12 +517,12 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                 skipped.Add(recipe + "选择未能确认");
                 context.Log($"选择配方「{recipe}」未能确认，跳过该配方：{ex.Message}；" + EndNote("未能确认") + "；"
                     + SaveProductionShot(navigator.LastObservedUi ?? withTarget, building.Name, recipe, "select-failed"));
-                return await navigator.WaitAsync("确认仍在制作界面", token, "close", DailyPage.HomeProduction);
+                return (await navigator.WaitAsync("确认仍在制作界面", token, "close", DailyPage.HomeProduction), listCache);
             }
         }
         skipped.Add(recipe + "选择未能确认");
         context.Log($"选择配方「{recipe}」在重新取帧后仍失败，跳过该配方：{last?.Message}；确认结束，已无更多重试；{navigator.DescribeLastSend()}；详情 OCR=无详情 OCR；{SaveProductionShot(navigator.LastObservedUi ?? production, building.Name, recipe, "select-failed")}");
-        return await navigator.WaitAsync("确认仍在制作界面", token, "close", DailyPage.HomeProduction);
+        return (await navigator.WaitAsync("确认仍在制作界面", token, "close", DailyPage.HomeProduction), listCache);
     }
 
     private async Task<(ObservedUi Page, int Claimed)> ClaimFinishedAsync(ObservedUi production, CancellationToken token)
@@ -626,12 +671,13 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
 
     private readonly record struct CategoryBar(RecipeLabel? Target, RecipeLabel? Confused, string? ConfusedName);
 
-    private async Task<(ObservedUi Page, RecipeLabel? Label)> FindRecipeAsync(ObservedUi production, HomeBuilding building,
-        string recipe, CancellationToken token)
+    private async Task<(ObservedUi Page, RecipeLabel? Label, RecipeListCache? ListCache)> FindRecipeAsync(ObservedUi production,
+        HomeBuilding building, string recipe, RecipeListCache? listCache, CancellationToken token)
     {
         var list = HomeCraftCatalog.ListRegion(building);
-        if (await FindRecipeLabelAsync(production, list, recipe, token) is { } visible) return (production, visible);
-        if (!building.Scrolls) return (production, null);
+        var (visible, cache) = await FindRecipeLabelWithCacheAsync(production, list, recipe, listCache, token);
+        if (visible is not null) return (production, visible, cache);
+        if (!building.Scrolls) return (production, null, cache);
         foreach (var down in new[] { true, false, true })
         {
             var stationary = 0;
@@ -643,12 +689,13 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                 production = await DragCraftSearchListAsync(production, from, to,
                     down ? "向下查找配方" : "向上查找配方", "close", DailyPage.HomeProduction,
                     "制作页", "制作页", token);
-                if (await FindRecipeLabelAsync(production, list, recipe, token) is { } found) return (production, found);
+                (var found, cache) = await FindRecipeLabelWithCacheAsync(production, list, recipe, null, token);
+                if (found is not null) return (production, found, cache);
                 if (SameList(previous, production, list) && ++stationary >= 2) break;
                 if (!SameList(previous, production, list)) stationary = 0;
             }
         }
-        return (production, null);
+        return (production, null, cache);
     }
 
     private static bool SameList(ObservedUi left, ObservedUi right, PixelRegion region)
@@ -683,14 +730,20 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
             context.Log($"未能识别「{recipe}」的拥有数量，本轮不按上限跳过；"
                 + SaveProductionShot(production, building.Name, recipe, "inventory-unreadable"));
 
-        // Owned-count OCR ages the incoming frame. Click MAX / 开始生产 on a fresh
-        // observation of those already-recognized buttons, not the OCR frame.
-        production = await navigator.WaitAsync("持有数量识别后取新鲜制作页再设数量", token, "close", DailyPage.HomeProduction);
+        // Owned-count OCR may age the incoming frame. Refresh only when needed before clicking MAX.
+        production = await EnsureFreshProductionAsync(production, "持有数量识别后取新鲜制作页再设数量", token);
         if (production.Ui.Has("max"))
         {
             var maxPoint = production.Ui.Targets["max"];
+            var beforeMaxFrame = production.Frame;
+            var qtyRegion = HomeCraftCatalog.CraftQtyRegionAtMax(maxPoint);
+            var maxStarted = Stopwatch.GetTimestamp();
             context.Log($"「{recipe}」点击 MAX：坐标=({maxPoint.X},{maxPoint.Y})，目标点位来源=模板目标 max（页面={production.Ui.Page}）");
-            production = await navigator.TransitionAsync(production, "max", "将数量设为 MAX", token, pages: [DailyPage.HomeProduction]);
+            production = await navigator.TransitionAsync(production, "max", "将数量设为 MAX", token,
+                accept: (current, _) => Task.FromResult(current.Ui.Page == DailyPage.HomeProduction
+                    && (RegionChanged(beforeMaxFrame, current.Frame, qtyRegion)
+                        || Stopwatch.GetElapsedTime(maxStarted) >= TimeSpan.FromMilliseconds(700))),
+                pages: [DailyPage.HomeProduction]);
             var sentMax = navigator.LastSendPoint ?? maxPoint;
             context.Log($"「{recipe}」MAX 点击已发出：坐标=({sentMax.X},{sentMax.Y})，目标点位来源=模板目标 {navigator.LastSendTarget ?? "max"}；{navigator.DescribeLastSend()}");
         }
@@ -714,11 +767,11 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
         }
 
         // Record the queue display before the start click on the post-MAX/post-quantity frame;
-        // WaitAsync below still takes a fresh frame for the click itself.
+        // refresh only when the frame has aged past Fresh.
         var queueBefore = await ReadQueueDisplayAsync(production, token);
         context.Log($"「{recipe}」开始生产点击前队列显示值：{queueBefore.Describe()}");
 
-        production = await navigator.WaitAsync("可制作数量识别后取新鲜制作页再开始生产", token, "close", DailyPage.HomeProduction);
+        production = await EnsureFreshProductionAsync(production, "可制作数量识别后取新鲜制作页再开始生产", token);
         if (!production.Ui.Has("start"))
         {
             skipped.Add(recipe + "无法开始生产");
@@ -910,8 +963,15 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                     return null;
                 }
                 var point = fresh.Ui.Targets["max"];
+                var beforeMaxFrame = fresh.Frame;
+                var qtyRegion = HomeCraftCatalog.CraftQtyRegionAtMax(point);
+                var maxStarted = Stopwatch.GetTimestamp();
                 Log($"{step}：点击前配方名(游戏内)=[{before.Title}] id={before.BaseRecipe}；Q={before.Quantity} Y={before.Required} X={before.Owned}");
-                page = await navigator.TransitionAsync(fresh, "max", $"磨坊「{recipe}」将数量设为 MAX", ct, pages: [DailyPage.HomeProduction]);
+                page = await navigator.TransitionAsync(fresh, "max", $"磨坊「{recipe}」将数量设为 MAX", ct,
+                    accept: (current, _) => Task.FromResult(current.Ui.Page == DailyPage.HomeProduction
+                        && (RegionChanged(beforeMaxFrame, current.Frame, qtyRegion)
+                            || Stopwatch.GetElapsedTime(maxStarted) >= TimeSpan.FromMilliseconds(700))),
+                    pages: [DailyPage.HomeProduction]);
                 Log($"{step}：点击坐标=({point.X},{point.Y})，等待 {Stopwatch.GetElapsedTime(started).TotalMilliseconds:0}ms；"
                     + "预期=Y 自动调整为最大可制作数量所需（X≥Y 恒成立）；实际=页面仍为制作页；随后重读 Q/X/Y 确认");
             }
@@ -1094,7 +1154,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
                 log($"OCR 标题：区域({region.X},{region.Y},{region.Width},{region.Height}) scale={scale} prep={prep} 原文=[{text}] 置信={conf:F2} → 置信不足，换下一档");
                 continue;
             }
-            if (compact.Length < 2) continue;
+            if (compact.Length < 2 && MillLayout.DetailRecipe(compact) is null) continue;
             var tier = MillCraftRules.TierOf(compact);
             log($"OCR 标题：区域({region.X},{region.Y},{region.Width},{region.Height}) scale={scale} prep={prep} 原文=[{text}] 置信={conf:F2} "
                 + $"解析=游戏内名[{compact}] 内部ID[{MillCraftRules.BaseRecipeOf(compact)}] 选中档位[{(tier.Length > 0 ? tier : "无")}]");
@@ -1244,6 +1304,7 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
     private async Task<(bool Matched, string Text)> ReadDetailTitleAsync(ObservedUi page, string expected, CancellationToken token)
     {
         string last = "";
+        var expectedCanonical = HomeCraftCatalog.CanonicalName(expected);
         foreach (var (scale, preprocessing) in new (int, OcrPreprocessing)[]
         {
             (2, OcrPreprocessing.Original),
@@ -1258,6 +1319,12 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
             if (string.IsNullOrEmpty(text)) continue;
             last = text;
             if (HomeCraftCatalog.NamesMatch(text, expected)) return (true, text);
+            var compact = HomeCraftCatalog.CanonicalName(text);
+            if (blocks.Min(b => b.Confidence) >= 0.95
+                && (compact.Length >= 2 || MillLayout.DetailRecipe(compact) is not null)
+                && !expectedCanonical.Contains(compact, StringComparison.Ordinal)
+                && !compact.Contains(expectedCanonical, StringComparison.Ordinal))
+                return (false, text);
         }
         if (last.Length == 0)
             last = await ReadTextAsync(page, HomeCraftCatalog.DetailTitleRegion, token);
@@ -1274,30 +1341,68 @@ internal sealed class HomeCraftWorkflow(UiNavigator navigator, HomeBuildingSessi
     private async Task<ClientPoint?> FindLabelAsync(ObservedUi page, PixelRegion region, string expected, CancellationToken token)
         => (await FindRecipeLabelAsync(page, region, expected, token))?.Point;
 
-    private async Task<RecipeLabel?> FindRecipeLabelAsync(ObservedUi page, PixelRegion region, string expected, CancellationToken token)
+    private async Task<(RecipeLabel? Label, RecipeListCache Cache)> FindRecipeLabelWithCacheAsync(ObservedUi page,
+        PixelRegion region, string expected, RecipeListCache? cache, CancellationToken token)
     {
-        var blocks = (await ocr.ReadAsync(page.Frame, token, region, 2)).ToList();
+        if (cache is not null && cache.Region == region && cache.Frame.SameClientSurface(page.Frame))
+        {
+            var cachedLabel = HomeCraftCatalog.LocateRecipeLabel(cache.Blocks, expected);
+            if (cachedLabel is null || NamePatchSimilar(cache.Frame, page.Frame, cachedLabel.Value)
+                || SameList(cache.Frame, page.Frame, region))
+                return (cachedLabel, cache);
+        }
+        var blocks = await ReadRecipeListBlocksAsync(page.Frame, region, token);
+        var updated = new RecipeListCache(page.Frame, region, blocks);
+        return (HomeCraftCatalog.LocateRecipeLabel(blocks, expected), updated);
+    }
+
+    private async Task<IReadOnlyList<TextRegion>> ReadRecipeListBlocksAsync(FrameSnapshot frame, PixelRegion region, CancellationToken token)
+    {
+        var blocks = (await ocr.ReadAsync(frame, token, region, 2)).ToList();
         if (blocks.Count == 0)
-            blocks.AddRange(await ocr.ReadAsync(page.Frame, token, region, 2, OcrPreprocessing.WhiteText));
+            blocks.AddRange(await ocr.ReadAsync(frame, token, region, 2, OcrPreprocessing.WhiteText));
         // A tall single-page list can drop the bottom row in one pass. Re-read the lower
         // half so first-page wrapped names such as 「旋转小马音乐盒」 are still collected.
         if (region.Height >= 600)
         {
             var lowerTop = region.Y + region.Height * 11 / 20;
             var lower = new PixelRegion(region.X, lowerTop, region.Width, region.Y + region.Height - lowerTop);
-            var extra = await ocr.ReadAsync(page.Frame, token, lower, 2);
+            var extra = await ocr.ReadAsync(frame, token, lower, 2);
             if (extra.Count == 0)
-                extra = await ocr.ReadAsync(page.Frame, token, lower, 2, OcrPreprocessing.WhiteText);
+                extra = await ocr.ReadAsync(frame, token, lower, 2, OcrPreprocessing.WhiteText);
             blocks.AddRange(extra);
         }
+        return blocks;
+    }
+
+    private async Task<RecipeLabel?> FindRecipeLabelAsync(ObservedUi page, PixelRegion region, string expected, CancellationToken token)
+    {
+        var blocks = await ReadRecipeListBlocksAsync(page.Frame, region, token);
         return HomeCraftCatalog.LocateRecipeLabel(blocks, expected);
     }
 
-    private static RecipeLabel? RelocateLabelOnFreshFrame(ObservedUi search, ObservedUi fresh, RecipeLabel label, PixelRegion list)
+    private static bool SameList(FrameSnapshot left, FrameSnapshot right, PixelRegion region)
     {
-        if (SameList(search, fresh, list) || NamePatchSimilar(search.Frame, fresh.Frame, label))
+        if (!left.SameClientSurface(right) || left.Width != 1920 || left.Height != 1080) return false;
+        var a = left.Pixels.Span;
+        var b = right.Pixels.Span;
+        var changed = 0;
+        var total = 0;
+        for (var y = region.Y; y < region.Y + region.Height; y += 6)
+        for (var x = region.X; x < region.X + region.Width; x += 6)
+        {
+            var i = y * left.Stride + x * 4;
+            if (Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]) > 60) changed++;
+            total++;
+        }
+        return changed < total * .04;
+    }
+
+    private static RecipeLabel? RelocateLabelOnFreshFrame(FrameSnapshot searchFrame, ObservedUi fresh, RecipeLabel label, PixelRegion list)
+    {
+        if (SameList(searchFrame, fresh.Frame, list) || NamePatchSimilar(searchFrame, fresh.Frame, label))
             return label;
-        return MatchNamePatch(search.Frame, fresh.Frame, label);
+        return MatchNamePatch(searchFrame, fresh.Frame, label);
     }
 
     private static bool NamePatchSimilar(FrameSnapshot left, FrameSnapshot right, RecipeLabel label)
