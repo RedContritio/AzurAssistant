@@ -69,10 +69,12 @@ internal sealed class HomeFarmWorkflow(UiNavigator navigator)
 
             try
             {
+                // 一键添加种子在仓库已满时页面保持在 SeedWarehouse，显式保留完整等待窗口以确保格子刷新后再对照。
                 warehouse = await navigator.TransitionAsync(warehouse, "seed-add",
                     attempt == 0 ? "第一次一键添加种子" : "第二次一键添加种子",
                     token, allowRetry: false,
                     accept: (current, _) => Task.FromResult(current.Ui.Page == DailyPage.SeedWarehouse),
+                    settle: DailyUiTiming.Default.SettleTimeout,
                     pages: [DailyPage.SeedWarehouse]);
             }
             catch (UiStepException clickError)

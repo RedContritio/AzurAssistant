@@ -42,7 +42,7 @@ internal static class FrameStability
             for (var bx = region.X; bx < endX; bx += blockSize)
             {
                 var maxX = Math.Min(bx + blockSize, endX);
-                var sumDiff = 0;
+                long sumDiff = 0;
                 var samples = 0;
 
                 // 块内按步长 2 采样，兼顾精度与速度。
@@ -61,7 +61,7 @@ internal static class FrameStability
 
                 if (samples == 0) continue;
                 totalBlocks++;
-                if (sumDiff > blockDiffThreshold * 3 * samples) dirtyBlocks++;
+                if (sumDiff > (long)blockDiffThreshold * 3 * samples) dirtyBlocks++;
             }
         }
 
@@ -164,8 +164,8 @@ internal static class FrameStability
         && current.SystemTimestamp >= earlier.SystemTimestamp
         && region.X >= 0 && region.Y >= 0
         && region.Width > 0 && region.Height > 0
-        && region.X + region.Width <= current.Width
-        && region.Y + region.Height <= current.Height
-        && earlier.Pixels.Length >= earlier.Stride * earlier.Height
-        && current.Pixels.Length >= current.Stride * current.Height;
+        && (long)region.X + region.Width <= current.Width
+        && (long)region.Y + region.Height <= current.Height
+        && earlier.Pixels.Length >= (long)earlier.Stride * earlier.Height
+        && current.Pixels.Length >= (long)current.Stride * current.Height;
 }

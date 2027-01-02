@@ -164,10 +164,25 @@ internal sealed partial class MillSession
                 if (generation != context.Execution.Generation) throw;
                 continue;
             }
-            await SettlePolicy.WaitVisualAsync(context, timing.SettleTimeout, timing.PollInterval, token);
+            var settleRegion = BoundingRegion(fresh.Frame, regions);
+            await SettlePolicy.WaitVisualAsync(context, timing.SettleTimeout, timing.PollInterval, token, settleRegion);
             return;
         }
         throw new ObservationInvalidatedException();
+    }
+
+    private static PixelRegion? BoundingRegion(FrameSnapshot frame, IReadOnlyList<PixelRegion> regions)
+    {
+        if (regions.Count == 0) return null;
+        var minX = regions.Min(r => r.X);
+        var minY = regions.Min(r => r.Y);
+        var maxX = regions.Max(r => r.X + r.Width);
+        var maxY = regions.Max(r => r.Y + r.Height);
+        var x0 = Math.Clamp(minX, 0, frame.Width);
+        var y0 = Math.Clamp(minY, 0, frame.Height);
+        var x1 = Math.Clamp(maxX, 0, frame.Width);
+        var y1 = Math.Clamp(maxY, 0, frame.Height);
+        return x1 - x0 >= 16 && y1 - y0 >= 16 ? new PixelRegion(x0, y0, x1 - x0, y1 - y0) : null;
     }
 
     private static bool Unchanged(FrameSnapshot a, FrameSnapshot b, PixelRegion region) =>

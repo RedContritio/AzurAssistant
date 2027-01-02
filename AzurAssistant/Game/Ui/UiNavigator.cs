@@ -124,18 +124,19 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
             context.Log($"{step}：{detail}");
             throw;
         }
-        _after = Now;
         var draggedAt = context.Execution.Elapsed;
         context.Log(step);
         var policy = SettlePolicy.ForMode(context.Execution.LowPerformance);
         if (policy.AllowVisualEarlySettle)
         {
             await context.Execution.DelayAsync(policy.DragMinSettle, token);
+            _after = Now;
             var dragBand = FrameStability.DragBandRegion(source.Frame, from, to);
             return await WaitCoreAsync(step + "后确认页面", token, null, [page, .. revealedPages],
                 quiescenceRegion: dragBand, dragOriginAt: draggedAt);
         }
         await context.Execution.DelayAsync(timing.SettleTimeout, token);
+        _after = Now;
         return await WaitAsync(step + "后确认页面", token, null, [page, .. revealedPages]);
     }
 
@@ -279,16 +280,16 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                 var elapsed = context.Execution.Elapsed;
                 var pastFallbackSettle = elapsed >= readyAt;
                 var targetReady = ui.Page != DailyPage.Unknown && pages.Contains(ui.Page) && (target is null || ui.Has(target));
-                // 带 accept 的操作由调用方明确校验结果状态，画面视觉静止后即可校验，无需额外等待 MinSettle 或 SettleTimeout；
-                // 仅在调用方显式指定 settle 等待时长（如餐桌喂食接受饱腹值不变）时保留 readyAt 门槛。
+                // 视觉提前确认仍须越过最小起效下限 minReadyAt，避免在点击前残留帧上空跑 accept OCR 或误判未更新的原页；
+                // 调用方显式指定 settle 等待时长（如餐桌喂食、一键添种接受原页不变）时保留完整 readyAt + StableDuration。
                 var canEarlyVisual = policy.AllowVisualEarlySettle && targetReady && !ui.SuspectedTransition && !explicitSettle
+                    && elapsed >= minReadyAt
                     && (accept is not null
-                        || elapsed >= minReadyAt
-                            && (dragOriginAt is not null
-                                || origin is null
-                                || ui.Page != origin.Ui.Page
-                                || (target is not null && !origin.Ui.Has(target))
-                                || origin.Ui.EvidenceKey != ui.EvidenceKey));
+                        || dragOriginAt is not null
+                        || origin is null
+                        || ui.Page != origin.Ui.Page
+                        || (target is not null && !origin.Ui.Has(target))
+                        || origin.Ui.EvidenceKey != ui.EvidenceKey);
                 if (Fresh(frame) && (ui.Page != DailyPage.Unknown || pages.Contains(DailyPage.Unknown)) && (pastFallbackSettle || canEarlyVisual))
                 {
                     var reuseMenu = origin is null && dragOriginAt is null && accept is null && ui.Page == DailyPage.Menu && pages.Contains(ui.Page)
@@ -306,14 +307,24 @@ internal sealed class UiNavigator(TaskContext context, IDailyUiRecognizer recogn
                     {
                         if (pastFallbackSettle && fallbackStableSince == TimeSpan.Zero)
                             fallbackStableSince = frame.SystemTimestamp;
-                        if (lastMatched is not null && IsVisuallySettled(lastMatched, current, target, quiescenceRegion, policy))
-                            visualStableFrames++;
-                        else
-                            visualStableFrames = 1;
-                        lastMatched = current;
+                        if (policy.AllowVisualEarlySettle && canEarlyVisual)
+                        {
+                            if (lastMatched is null)
+                            {
+                                lastMatched = current;
+                                visualStableFrames = 1;
+                            }
+                            else if (frame.SystemTimestamp - lastMatched.Frame.SystemTimestamp >= policy.MinFrameGap)
+                            {
+                                if (IsVisuallySettled(lastMatched, current, target, quiescenceRegion, policy))
+                                    visualStableFrames++;
+                                else
+                                    visualStableFrames = 1;
+                                lastMatched = current;
+                            }
+                        }
 
-                        var visualSettled = (canEarlyVisual || (policy.AllowVisualEarlySettle && pastFallbackSettle && targetReady && !ui.SuspectedTransition && accept is not null))
-                            && visualStableFrames >= policy.RequiredStableFrames;
+                        var visualSettled = canEarlyVisual && visualStableFrames >= policy.RequiredStableFrames;
                         var fallbackSettled = pastFallbackSettle && (reuseMenu
                             || fallbackStableSince != TimeSpan.Zero && frame.SystemTimestamp - fallbackStableSince >= timing.StableDuration);
                         if (visualSettled || fallbackSettled)

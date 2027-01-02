@@ -117,7 +117,7 @@ public sealed class InputCoordinator(IGameInput backend, Action<ResponseTiming>?
                 if (remaining > TimeSpan.Zero)
                 {
                     await _execution.DelayAsync(remaining, token);
-                    if (remaining > ShortThrottleTailLimit)
+                    if (remaining > ShortThrottleTailLimit || menuFrameAgeLimit is null)
                     {
                         _clickControl.InvalidateObservations(changeGeneration: false);
                         throw new ObservationInvalidatedException();

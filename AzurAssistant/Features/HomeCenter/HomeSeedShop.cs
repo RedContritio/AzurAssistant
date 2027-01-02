@@ -161,7 +161,7 @@ internal sealed class HomeSeedShop(TaskContext context, IDailyUiRecognizer daily
                 _lastDragBeforeFrame = frame;
                 var beforeScroll = ListFingerprint(frame);
                 await ActAsync(frame, (f, ct) => context.Input.DragMenuAsync(f, new(268, 882), new(268, 517), ct), token,
-            quiescenceRegion: FrameStability.DragBandRegion(frame, new(268, 882), new(268, 517)), isDrag: true);
+                    quiescenceRegion: FrameStability.DragBandRegion(frame, new(268, 882), new(268, 517)), isDrag: true);
                 var afterScroll = await WaitForListStableAsync("确认拖动后的小铺", token, frame);
                 _lastDragAfterFrame = afterScroll.Frame;
                 if (afterScroll.Stable && beforeScroll.SequenceEqual(afterScroll.Fingerprint))

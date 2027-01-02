@@ -12,6 +12,7 @@ namespace AzurAssistant.Game.Ui;
 internal readonly record struct SettlePolicy(
     TimeSpan MinSettle,
     TimeSpan DragMinSettle,
+    TimeSpan MinFrameGap,
     int RequiredStableFrames,
     int MaxAnchorDriftPixels,
     bool AllowVisualEarlySettle)
@@ -19,6 +20,7 @@ internal readonly record struct SettlePolicy(
     public static SettlePolicy Normal { get; } = new(
         MinSettle: TimeSpan.FromMilliseconds(150),
         DragMinSettle: TimeSpan.FromMilliseconds(200),
+        MinFrameGap: TimeSpan.FromMilliseconds(120),
         RequiredStableFrames: 2,
         MaxAnchorDriftPixels: 2,
         AllowVisualEarlySettle: true);
@@ -26,15 +28,19 @@ internal readonly record struct SettlePolicy(
     public static SettlePolicy LowPerformance { get; } = new(
         MinSettle: TimeSpan.FromMilliseconds(350),
         DragMinSettle: TimeSpan.FromMilliseconds(450),
+        MinFrameGap: TimeSpan.FromMilliseconds(200),
         RequiredStableFrames: 3,
         MaxAnchorDriftPixels: 2,
         AllowVisualEarlySettle: false);
 
     public static SettlePolicy ForMode(bool lowPerformance) => lowPerformance ? LowPerformance : Normal;
 
+    private static TimeSpan Now => TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
+
     /// <summary>
     /// 通用操作后视觉静止等待（供 <c>HomeSeedShop</c>、<c>CommissionSession</c>、<c>MillSession</c> 等直接输入后的短等待复用）：
-    /// 正常模式下先越过极短起效下限，再连续观察 2 帧静止即返回；若画面持续变化或处于低配模式，则以 <paramref name="settleTimeout"/> 兜底。
+    /// 正常模式下先越过极短起效下限，再连续观察间隔 ≥ <see cref="MinFrameGap"/> 的静止帧即返回；
+    /// 若画面持续变化或处于低配模式，则以暂停感知的 <paramref name="settleTimeout"/> 兜底。
     /// </summary>
     public static async Task WaitVisualAsync(
         TaskContext context,
@@ -52,8 +58,6 @@ internal readonly record struct SettlePolicy(
             return;
         }
 
-        var started = context.Execution.Elapsed;
-        var deadlineAt = started + settleTimeout;
         var minWait = isDrag ? policy.DragMinSettle : policy.MinSettle;
         if (minWait >= settleTimeout)
         {
@@ -62,47 +66,64 @@ internal readonly record struct SettlePolicy(
         }
 
         await context.Execution.DelayAsync(minWait, token);
-        var after = TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency);
+        var remainingBudget = settleTimeout - minWait;
+        using var deadline = context.Execution.CreateDeadline(token);
+        deadline.CancelAfter(remainingBudget);
+
+        var after = Now;
         FrameSnapshot? previous = null;
         var stableFrames = 0;
 
-        while (true)
+        try
         {
-            var remaining = deadlineAt - context.Execution.Elapsed;
-            if (remaining <= TimeSpan.Zero) return;
-
-            using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            stepCts.CancelAfter(remaining);
-            FrameSnapshot frame;
-            try { frame = await context.Frames.ReadAfterAsync(after, stepCts.Token); }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested) { return; }
-
-            await context.Execution.WaitAsync(token);
-            if (!context.Execution.IsObservationCurrent(frame))
+            while (true)
             {
-                previous = null;
-                stableFrames = 0;
-                continue;
-            }
-
-            if (frame.SystemTimestamp > after) after = frame.SystemTimestamp;
-            if (previous is not null && previous.SameViewport(frame))
-            {
-                var roi = region ?? new PixelRegion(frame.Width / 6, frame.Height / 6,
-                    frame.Width * 2 / 3, frame.Height * 2 / 3);
-                if (FrameStability.IsQuiescent(previous, frame, roi))
+                var frame = await context.Frames.ReadAfterAsync(after, deadline.Token);
+                await context.Execution.WaitAsync(deadline.Token);
+                if (frame.SystemTimestamp > after) after = frame.SystemTimestamp;
+                if (!context.Execution.IsObservationCurrent(frame))
                 {
-                    if (++stableFrames >= policy.RequiredStableFrames) return;
+                    previous = null;
+                    stableFrames = 0;
+                    if (pollInterval > TimeSpan.Zero)
+                        await context.Execution.DelayAsync(pollInterval, deadline.Token);
+                    var currentNow = Now;
+                    if (currentNow > after) after = currentNow;
+                    continue;
                 }
-                else stableFrames = 1;
-            }
-            else stableFrames = 1;
 
-            previous = frame;
-            remaining = deadlineAt - context.Execution.Elapsed;
-            if (remaining <= TimeSpan.Zero) return;
-            var sleep = pollInterval < remaining ? pollInterval : remaining;
-            if (sleep > TimeSpan.Zero) await context.Execution.DelayAsync(sleep, token);
+                if (previous is not null && previous.SameViewport(frame))
+                {
+                    if (frame.SystemTimestamp - previous.SystemTimestamp < policy.MinFrameGap)
+                    {
+                        var waitGap = policy.MinFrameGap - (frame.SystemTimestamp - previous.SystemTimestamp);
+                        await context.Execution.DelayAsync(waitGap, deadline.Token);
+                        continue;
+                    }
+                    var roi = region ?? new PixelRegion(frame.Width / 6, frame.Height / 6,
+                        frame.Width * 2 / 3, frame.Height * 2 / 3);
+                    if (FrameStability.IsQuiescent(previous, frame, roi))
+                    {
+                        if (++stableFrames >= policy.RequiredStableFrames) return;
+                    }
+                    else stableFrames = 1;
+                    previous = frame;
+                }
+                else
+                {
+                    previous = frame;
+                    stableFrames = 1;
+                }
+
+                if (pollInterval > TimeSpan.Zero)
+                    await context.Execution.DelayAsync(pollInterval, deadline.Token);
+                var wokeNow = Now;
+                if (wokeNow > after) after = wokeNow;
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            await context.Execution.WaitAsync(token);
         }
     }
 }
