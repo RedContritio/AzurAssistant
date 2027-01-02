@@ -44,10 +44,10 @@ internal sealed class ShinyTreasureHost(
 
     public async Task<ClientPoint?> LocateHomeEntryAsync(CancellationToken token)
     {
+        var diagnostic = "";
         try
         {
             ClientPoint? located = null;
-            var diagnostic = "";
             var home = await navigator.WaitUntilAsync("确认家园中枢闪亮奇珍入口", token,
                 accept: async (observed, ct) =>
                 {
@@ -64,7 +64,8 @@ internal sealed class ShinyTreasureHost(
         }
         catch (UiStepException error)
         {
-            context.Log($"[闪亮奇珍] WARN 定位家园中枢「闪亮奇珍」入口失败：{error.Message}");
+            var detail = string.IsNullOrEmpty(diagnostic) ? "" : $"（{diagnostic}）";
+            context.Log($"[闪亮奇珍] WARN 定位家园中枢「闪亮奇珍」入口失败：{error.Message}{detail}");
         }
         return null;
     }

@@ -105,7 +105,7 @@ public sealed class PpOcrReader(string? modelDirectory = null) : IDisposable
         }
         var result = _engine.Detect(bitmap, Options, token);
         token.ThrowIfCancellationRequested();
-        var regions = result.TextBlocks.Where(block => block.BoxPoints.Length > 0).Select(block =>
+        var regions = Array.AsReadOnly(result.TextBlocks.Where(block => block.BoxPoints.Length > 0).Select(block =>
         {
             var left = block.BoxPoints.Min(p => p.X);
             var top = block.BoxPoints.Min(p => p.Y);
@@ -118,7 +118,7 @@ public sealed class PpOcrReader(string? modelDirectory = null) : IDisposable
                 CharacterConfidences = block.CharScores is { } characters && characters.Length == block.Text.Length
                     ? Array.AsReadOnly(characters.ToArray()) : null
             };
-        }).ToArray();
+        }).ToArray());
         _cache.Store(frame, roi, scale, preprocessing, regions);
         return regions;
     }

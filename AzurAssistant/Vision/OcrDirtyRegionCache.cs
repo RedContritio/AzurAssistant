@@ -3,16 +3,17 @@ using AzurAssistant.Contracts;
 namespace AzurAssistant.Vision;
 
 /// <summary>
-/// OCR 局部 ROI 脏区缓存（本地抓帧与云端视频流统一规则）：
+/// OCR 局部 ROI 脏区缓存（本地抓帧与云端视频流统一规则；由调用方 <see cref="PpOcrReader"/> 串行访问）：
 /// - 非空识别结果：有效区域内所有像素的 B/G/R 三通道差值均不超过 MaxChannelDelta（默认 3，允许 0 个越界像素）时复用缓存；
 /// - 空识别结果（0 块）：要求有效区域内所有像素逐字节完全一致（delta == 0）才复用缓存，
-///   既避免静止空白区域反复冷推理，又确保画面发生任意微变时立即重新推理。
+///   既避免静止空白区域反复冷推理，又确保画面发生任意微变时立即重新推理；
+/// - 缓存键包含帧宽高，支持 1920×1080 主帧与合成裁剪小帧共存，不互相清空。
 /// </summary>
 internal sealed class OcrDirtyRegionCache(int capacity = 64, int maxChannelDelta = 3, int maxTotalBytes = 16 * 1024 * 1024)
 {
     private const int LocalContrastRadius = 2;
 
-    private readonly record struct CacheKey(PixelRegion EffectiveRoi, PixelRegion Roi, int Scale, OcrPreprocessing Preprocessing);
+    private readonly record struct CacheKey(int FrameWidth, int FrameHeight, PixelRegion EffectiveRoi, PixelRegion Roi, int Scale, OcrPreprocessing Preprocessing);
 
     private sealed class CacheEntry(CacheKey key, byte[] bgrSnapshot, IReadOnlyList<TextRegion> result)
     {
@@ -21,10 +22,8 @@ internal sealed class OcrDirtyRegionCache(int capacity = 64, int maxChannelDelta
         public IReadOnlyList<TextRegion> Result { get; set; } = result;
     }
 
-    private readonly List<CacheEntry> _entries = new(capacity);
-    private int _frameWidth;
-    private int _frameHeight;
-    private int _totalBytes;
+    private readonly List<CacheEntry> _entries = new(Math.Max(0, capacity));
+    private long _totalBytes;
 
     public long Hits { get; private set; }
     public long Misses { get; private set; }
@@ -43,15 +42,14 @@ internal sealed class OcrDirtyRegionCache(int capacity = 64, int maxChannelDelta
         out IReadOnlyList<TextRegion> result)
     {
         result = Array.Empty<TextRegion>();
-        if (_frameWidth != 0 && (frame.Width != _frameWidth || frame.Height != _frameHeight))
+        if (capacity <= 0 || maxTotalBytes <= 0 || !HasValidPixels(frame, roi))
         {
-            Clear();
             Misses++;
             return false;
         }
 
         var effective = EffectiveRegion(frame, roi, preprocessing);
-        var key = new CacheKey(effective, roi, scale, preprocessing);
+        var key = new CacheKey(frame.Width, frame.Height, effective, roi, scale, preprocessing);
         for (var i = 0; i < _entries.Count; i++)
         {
             var entry = _entries[i];
@@ -79,18 +77,15 @@ internal sealed class OcrDirtyRegionCache(int capacity = 64, int maxChannelDelta
     public void Store(FrameSnapshot frame, PixelRegion roi, int scale, OcrPreprocessing preprocessing,
         IReadOnlyList<TextRegion> result)
     {
-        if (frame.Width != _frameWidth || frame.Height != _frameHeight)
-        {
-            Clear();
-            _frameWidth = frame.Width;
-            _frameHeight = frame.Height;
-        }
+        if (capacity <= 0 || maxTotalBytes <= 0 || !HasValidPixels(frame, roi)) return;
 
         var effective = EffectiveRegion(frame, roi, preprocessing);
-        var byteCount = checked(effective.Width * effective.Height * 3);
-        if (byteCount <= 0 || byteCount > maxTotalBytes) return;
+        if (!HasValidPixels(frame, effective)) return;
+        var byteCountLong = (long)effective.Width * effective.Height * 3;
+        if (byteCountLong <= 0 || byteCountLong > maxTotalBytes || byteCountLong > int.MaxValue) return;
+        var byteCount = (int)byteCountLong;
 
-        var key = new CacheKey(effective, roi, scale, preprocessing);
+        var key = new CacheKey(frame.Width, frame.Height, effective, roi, scale, preprocessing);
         for (var i = 0; i < _entries.Count; i++)
         {
             var existing = _entries[i];
@@ -105,7 +100,7 @@ internal sealed class OcrDirtyRegionCache(int capacity = 64, int maxChannelDelta
             return;
         }
 
-        while (_entries.Count >= capacity || _totalBytes + byteCount > maxTotalBytes)
+        while (_entries.Count >= capacity || _totalBytes > maxTotalBytes - byteCount)
         {
             if (_entries.Count == 0) break;
             var lastIndex = _entries.Count - 1;
@@ -123,17 +118,22 @@ internal sealed class OcrDirtyRegionCache(int capacity = 64, int maxChannelDelta
     {
         _entries.Clear();
         _totalBytes = 0;
-        _frameWidth = 0;
-        _frameHeight = 0;
     }
+
+    private static bool HasValidPixels(FrameSnapshot frame, PixelRegion region)
+        => frame.Width > 0 && frame.Height > 0 && frame.Stride >= frame.Width * 4
+            && region.X >= 0 && region.Y >= 0 && region.Width > 0 && region.Height > 0
+            && (long)region.X + region.Width <= frame.Width
+            && (long)region.Y + region.Height <= frame.Height
+            && frame.Pixels.Length >= (long)frame.Stride * frame.Height;
 
     private static bool IsClean(FrameSnapshot frame, PixelRegion region, byte[] cachedBgr, int allowedDelta)
     {
-        var pixels = frame.Pixels.Span;
-        if (pixels.Length < frame.Stride * frame.Height) return false;
-        var expectedBytes = region.Width * region.Height * 3;
+        if (!HasValidPixels(frame, region)) return false;
+        var expectedBytes = (long)region.Width * region.Height * 3;
         if (cachedBgr.Length != expectedBytes) return false;
 
+        var pixels = frame.Pixels.Span;
         var dst = 0;
         var endY = region.Y + region.Height;
         var endX = region.X + region.Width;

@@ -86,6 +86,7 @@ public sealed class DailyUiRecognizer(TemplateCatalog templates, WorldHudReader 
         {
             mailDismiss = true;
             targets["mail-dismiss"] = targets["reward-dismiss-faint"];
+            targetScores["mail-dismiss"] = targetScores["reward-dismiss-faint"];
         }
         if (mailReward && mailDismiss) return Result(DailyPage.MailReward);
         if (mailReward || mailDismiss) return Result(DailyPage.Unknown);
