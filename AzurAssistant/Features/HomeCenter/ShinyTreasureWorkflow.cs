@@ -46,11 +46,19 @@ internal sealed class ShinyTreasureHost(
     {
         try
         {
-            var home = await navigator.WaitAsync("确认家园中枢闪亮奇珍入口", token, "home-shiny-treasure", DailyPage.HomeCenter);
+            ClientPoint? located = null;
+            var diagnostic = "";
+            var home = await navigator.WaitUntilAsync("确认家园中枢闪亮奇珍入口", token,
+                accept: async (observed, ct) =>
+                {
+                    (located, diagnostic) = await reader.ReadHomeEntryAsync(observed.Frame, ct);
+                    return located is not null;
+                },
+                DailyPage.HomeCenter);
             _decisionFrame = home.Frame;
-            if (home.Ui.Targets.TryGetValue("home-shiny-treasure", out var point))
+            if (located is { } point)
             {
-                context.Log($"[闪亮奇珍] 家园中枢入口定位：OCR 读到「闪亮奇珍」按钮，点击坐标=({point.X},{point.Y})");
+                context.Log($"[闪亮奇珍] 家园中枢入口定位：OCR 读到「闪亮奇珍」按钮，点击坐标=({point.X},{point.Y})（{diagnostic}）");
                 return point;
             }
         }

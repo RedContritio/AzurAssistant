@@ -15,6 +15,7 @@ public enum OcrPreprocessing { Original, WhiteText, LocalContrast, RedText }
 public sealed class PpOcrReader(string? modelDirectory = null) : IDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly OcrDirtyRegionCache _cache = new();
     private RapidOcr? _engine;
     private bool _disposed;
     private readonly string _modelDirectory = modelDirectory ?? Path.Combine(AppContext.BaseDirectory, "models", "ppocr-v5");
@@ -45,46 +46,66 @@ public sealed class PpOcrReader(string? modelDirectory = null) : IDisposable
     private IReadOnlyList<TextRegion> Read(FrameSnapshot frame, PixelRegion roi, int scale, OcrPreprocessing preprocessing, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        if (_cache.TryGet(frame, roi, scale, preprocessing, out var cached)) return cached;
+
         _engine ??= LoadEngine(token);
         var width = checked(roi.Width * scale);
         var height = checked(roi.Height * scale);
         using var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
         var row = new byte[width * 4];
+        var srcPixels = frame.Pixels.Span;
+        var dstPtr = bitmap.GetPixels();
+        var rowBytes = bitmap.RowBytes;
         var contrast = preprocessing == OcrPreprocessing.LocalContrast ? EnhanceLocalContrast(frame, roi, token) : null;
-        for (var y = 0; y < height; y++)
+        for (var sy = 0; sy < roi.Height; sy++)
         {
             token.ThrowIfCancellationRequested();
-            for (var x = 0; x < width; x++)
+            var srcRowOffset = (sy + roi.Y) * frame.Stride + roi.X * 4;
+            var contrastRowOffset = sy * roi.Width;
+            for (var sx = 0; sx < roi.Width; sx++)
             {
-                frame.Pixels.Span.Slice(((y / scale + roi.Y) * frame.Width + x / scale + roi.X) * 4, 4)
-                    .CopyTo(row.AsSpan(x * 4, 4));
+                var k = srcRowOffset + sx * 4;
+                byte b, g, r;
                 if (contrast != null)
                 {
-                    var value = contrast[(y / scale) * roi.Width + x / scale];
-                    row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = value;
+                    b = g = r = contrast[contrastRowOffset + sx];
                 }
                 else if (preprocessing == OcrPreprocessing.WhiteText)
                 {
-                    var b = row[x * 4]; var g = row[x * 4 + 1]; var r = row[x * 4 + 2];
-                    var minimum = Math.Min(r, Math.Min(g, b)); var maximum = Math.Max(r, Math.Max(g, b));
+                    var sb = srcPixels[k]; var sg = srcPixels[k + 1]; var sr = srcPixels[k + 2];
+                    var minimum = Math.Min(sr, Math.Min(sg, sb)); var maximum = Math.Max(sr, Math.Max(sg, sb));
                     // White HUD glyphs remain bright and nearly neutral over changing saturated scenery.
-                    var value = (byte)(minimum >= 175 && maximum - minimum <= 60 ? 0 : 255);
-                    row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = value;
+                    b = g = r = (byte)(minimum >= 175 && maximum - minimum <= 60 ? 0 : 255);
                 }
                 else if (preprocessing == OcrPreprocessing.RedText)
                 {
-                    var b = row[x * 4]; var g = row[x * 4 + 1]; var r = row[x * 4 + 2];
+                    var sb = srcPixels[k]; var sg = srcPixels[k + 1]; var sr = srcPixels[k + 2];
                     // Red glyphs over green scenery become bright; neutral glyphs stay mid-gray.
-                    var value = (byte)Math.Clamp(128 + (r - (g + b) / 2.0) * 2, 0, 255);
-                    row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = value;
+                    b = g = r = (byte)Math.Clamp(128 + (sr - (sg + sb) / 2.0) * 2, 0, 255);
                 }
-                row[x * 4 + 3] = 255;
+                else
+                {
+                    b = srcPixels[k]; g = srcPixels[k + 1]; r = srcPixels[k + 2];
+                }
+
+                var dstX = sx * scale * 4;
+                for (var rx = 0; rx < scale; rx++)
+                {
+                    row[dstX] = b;
+                    row[dstX + 1] = g;
+                    row[dstX + 2] = r;
+                    row[dstX + 3] = 255;
+                    dstX += 4;
+                }
             }
-            Marshal.Copy(row, 0, bitmap.GetPixels() + y * bitmap.RowBytes, row.Length);
+
+            var dstY = sy * scale;
+            for (var ry = 0; ry < scale; ry++)
+                Marshal.Copy(row, 0, dstPtr + (dstY + ry) * rowBytes, row.Length);
         }
         var result = _engine.Detect(bitmap, Options, token);
         token.ThrowIfCancellationRequested();
-        return result.TextBlocks.Where(block => block.BoxPoints.Length > 0).Select(block =>
+        var regions = result.TextBlocks.Where(block => block.BoxPoints.Length > 0).Select(block =>
         {
             var left = block.BoxPoints.Min(p => p.X);
             var top = block.BoxPoints.Min(p => p.Y);
@@ -98,6 +119,8 @@ public sealed class PpOcrReader(string? modelDirectory = null) : IDisposable
                     ? Array.AsReadOnly(characters.ToArray()) : null
             };
         }).ToArray();
+        _cache.Store(frame, roi, scale, preprocessing, regions);
+        return regions;
     }
 
     // Remove the local background luminance while retaining edges of faded, translucent glyphs.
@@ -170,7 +193,7 @@ public sealed class PpOcrReader(string? modelDirectory = null) : IDisposable
     public void Dispose()
     {
         _gate.Wait();
-        try { if (_disposed) return; _disposed = true; _engine?.Dispose(); _engine = null; }
+        try { if (_disposed) return; _disposed = true; _cache.Clear(); _engine?.Dispose(); _engine = null; }
         finally { _gate.Release(); }
     }
 

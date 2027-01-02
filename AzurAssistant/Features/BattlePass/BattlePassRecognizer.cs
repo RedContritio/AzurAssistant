@@ -15,16 +15,23 @@ public sealed class BattlePassRecognizer(IDailyUiRecognizer shared, TemplateCata
     {
         token.ThrowIfCancellationRequested();
         var targets = new Dictionary<string, ClientPoint>();
+        var targetScores = new Dictionary<string, double>();
         var scores = new List<string>();
         bool Match(string id, string? target = null)
         {
             var found = templates.Match(frame, id, out var score);
             scores.Add($"{id}={score:F3}");
             if (found is null) return false;
-            targets[target ?? id] = found.Center; return true;
+            var key = target ?? id;
+            targets[key] = found.Center;
+            targetScores[key] = score;
+            return true;
         }
         DailyUiObservation Result(DailyPage page) => new(page, page == DailyPage.Unknown ? new Dictionary<string, ClientPoint>() : targets)
-            { Diagnostic = string.Join(",", scores) };
+        {
+            Diagnostic = string.Join(",", scores),
+            TargetScores = page == DailyPage.Unknown ? null : targetScores
+        };
         var level = Match("level-title"); var emblem = Match("level-emblem");
         if (level && emblem) return Result(DailyPage.PassLevelUp);
         if (level || emblem) return Result(DailyPage.Unknown);
@@ -55,7 +62,17 @@ public sealed class BattlePassRecognizer(IDailyUiRecognizer shared, TemplateCata
             return Result(DailyPage.PassSeasonIntro);
         var ui = await shared.ObserveAsync(frame, token);
         if (ui.Page == DailyPage.Menu && Match("menu-entry"))
-            return ui with { Targets = ui.Targets.Concat(targets.Where(p => p.Key == "menu-entry")).ToDictionary() };
+        {
+            var mergedScores = ui.TargetScores is null
+                ? new Dictionary<string, double>()
+                : new Dictionary<string, double>(ui.TargetScores);
+            if (targetScores.TryGetValue("menu-entry", out var menuScore)) mergedScores["menu-entry"] = menuScore;
+            return ui with
+            {
+                Targets = ui.Targets.Concat(targets.Where(p => p.Key == "menu-entry")).ToDictionary(),
+                TargetScores = mergedScores
+            };
+        }
         return ui.Page == DailyPage.Unknown ? ui with { Diagnostic = string.Join(",", scores) + "；" + ui.Diagnostic } : ui;
     }
 }

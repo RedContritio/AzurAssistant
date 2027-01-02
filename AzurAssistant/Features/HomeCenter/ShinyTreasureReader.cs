@@ -202,6 +202,35 @@ public sealed class ShinyTreasureReader(PpOcrReader ocr)
                 $"闪亮奇珍当前仅支持 {ReferenceWidth}×{ReferenceHeight} 客户区，实际 {frame.Width}×{frame.Height}。");
     }
 
+    /// <summary>按需在家园中枢底部快捷栏 OCR 定位「闪亮奇珍」入口，避免每帧家园中枢识别都重复跑大图 OCR。</summary>
+    public async Task<(ClientPoint? Center, string Diagnostic)> ReadHomeEntryAsync(FrameSnapshot frame, CancellationToken token)
+    {
+        ValidateFrame(frame);
+        try
+        {
+            var regions = await ocr.ReadAsync(frame, token, HomeEntryRegion, 2, OcrPreprocessing.Original);
+            var candidates = regions.Where(region => region.Confidence >= 0.80).ToArray();
+            var matched = candidates.Where(region =>
+                RemoveSpaces(region.Text).Contains("闪亮", StringComparison.Ordinal)
+                || RemoveSpaces(region.Text).Contains("奇珍", StringComparison.Ordinal)).ToArray();
+            var text = string.Concat(candidates.OrderBy(region => region.X).Select(region => RemoveSpaces(region.Text)));
+            if (!text.Contains("闪亮奇珍", StringComparison.Ordinal))
+                return (null, $"未读到闪亮奇珍[{text}]");
+            var boxes = matched.Length > 0 ? matched : candidates;
+            var left = boxes.Min(region => region.X);
+            var top = boxes.Min(region => region.Y);
+            var right = boxes.Max(region => region.X + region.Width);
+            var bottom = boxes.Max(region => region.Y + region.Height);
+            var center = new ClientPoint((int)Math.Round((left + right) / 2), (int)Math.Round((top + bottom) / 2));
+            return (center, $"置信度{boxes.Max(region => region.Confidence):F3} 中心({center.X},{center.Y}) 原文=[{text}]");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error)
+        {
+            return (null, $"读取异常{error.GetType().Name}");
+        }
+    }
+
     public async Task<ShinyTreasureBalance> ReadBalanceAsync(FrameSnapshot frame, CancellationToken token,
         bool dialog = false)
     {

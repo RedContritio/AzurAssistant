@@ -50,10 +50,17 @@ public static class OpenCvTemplateMatcher
         }
         Cv2.MeanStdDev(gray, out _, out var deviation);
         if (deviation.Val0 < 1) return new(0, default);
-        using var target = new Mat(template.Height, template.Width, MatType.CV_8UC1);
-        Marshal.Copy(template.ChannelPixels, 0, target.Data, template.ChannelPixels.Length);
+        if (template.ChannelPixels.Length < checked(template.Width * template.Height))
+            throw new ArgumentException("模板像素尺寸无效。");
         using var scores = new Mat();
-        Cv2.MatchTemplate(gray, target, scores, TemplateMatchModes.CCoeffNormed);
+        unsafe
+        {
+            fixed (byte* tpl = template.ChannelPixels)
+            {
+                using var target = Mat.FromPixelData(template.Height, template.Width, MatType.CV_8UC1, (nint)tpl);
+                Cv2.MatchTemplate(gray, target, scores, TemplateMatchModes.CCoeffNormed);
+            }
+        }
         Cv2.MinMaxLoc(scores, out var minimum, out var best, out var minimumPoint, out var point);
         if (allowInvertedContrast && -minimum > best) { best = -minimum; point = minimumPoint; }
         return new(double.IsFinite(best) ? best : 0,

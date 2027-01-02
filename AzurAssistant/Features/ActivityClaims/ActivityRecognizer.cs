@@ -39,16 +39,28 @@ public sealed class ActivityRecognizer : IDailyUiRecognizer
     public async Task<DailyUiObservation> ObserveAsync(FrameSnapshot frame, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var shared = await _shared.ObserveAsync(frame, token);
-        if (shared.Page is DailyPage.MailReward or DailyPage.HomeLevelUp or DailyPage.MailEmpty or DailyPage.HomeReward) return shared;
+        DailyUiObservation? shared = null;
+        if (_shared is DailyUiRecognizer daily)
+        {
+            if (daily.ObserveOverlaysOnly(frame) is { } overlay) return overlay;
+        }
+        else
+        {
+            shared = await _shared.ObserveAsync(frame, token);
+            if (shared.Page is DailyPage.MailReward or DailyPage.HomeLevelUp or DailyPage.MailEmpty or DailyPage.HomeReward) return shared;
+        }
         var targets = new Dictionary<string, ClientPoint>();
+        var targetScores = new Dictionary<string, double>();
         var scores = new List<string>();
         bool Match(string id, PixelRegion? region = null, string? target = null)
         {
             var found = _templates.Match(frame, id, out var score, region);
             scores.Add($"{id}={score:F3}");
             if (found is null) return false;
-            targets[target ?? id] = found.Center; return true;
+            var key = target ?? id;
+            targets[key] = found.Center;
+            targetScores[key] = score;
+            return true;
         }
         var day = Match("day-tab"); var week = Match("week-tab");
         var close = Match("close");
@@ -79,7 +91,11 @@ public sealed class ActivityRecognizer : IDailyUiRecognizer
                 {
                     ready = IsRedAlert(frame, targets[$"chest-{i}"], out var redPixels);
                     scores.Add($"chest-{i}-red={redPixels}");
-                    if (!ready) targets.Remove($"chest-{i}");
+                    if (!ready)
+                    {
+                        targets.Remove($"chest-{i}");
+                        targetScores.Remove($"chest-{i}");
+                    }
                 }
                 if (ready)
                 {
@@ -106,12 +122,24 @@ public sealed class ActivityRecognizer : IDailyUiRecognizer
             return new ActivityObservation(page, targets, activity, taskName, rowStates.All(s => s == "settled"), chests)
             {
                 EvidenceKey = $"{activity}:{taskName}:{string.Join(',', rowStates)}:{string.Join(',', chests)}",
-                Diagnostic = $"活跃度={activity?.ToString() ?? "未知"}；OCR={string.Join('|', text.Select(t => $"{t.Text}({t.Confidence:F2})"))}；行={string.Join(',', rowStates)}；宝箱={string.Join(',', chests)}；" + string.Join(",", scores)
+                Diagnostic = $"活跃度={activity?.ToString() ?? "未知"}；OCR={string.Join('|', text.Select(t => $"{t.Text}({t.Confidence:F2})"))}；行={string.Join(',', rowStates)}；宝箱={string.Join(',', chests)}；" + string.Join(",", scores),
+                TargetScores = targetScores
             };
         }
         if (day || week) return new(DailyPage.Unknown, new Dictionary<string, ClientPoint>()) { Diagnostic = string.Join(",", scores) };
+        shared ??= await _shared.ObserveAsync(frame, token);
         if (shared.Page == DailyPage.Menu && Match("menu-entry"))
-            return shared with { Targets = shared.Targets.Concat(targets.Where(p => p.Key == "menu-entry")).ToDictionary() };
+        {
+            var mergedScores = shared.TargetScores is null
+                ? new Dictionary<string, double>()
+                : new Dictionary<string, double>(shared.TargetScores);
+            if (targetScores.TryGetValue("menu-entry", out var menuScore)) mergedScores["menu-entry"] = menuScore;
+            return shared with
+            {
+                Targets = shared.Targets.Concat(targets.Where(p => p.Key == "menu-entry")).ToDictionary(),
+                TargetScores = mergedScores
+            };
+        }
         return shared;
     }
 
